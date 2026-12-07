@@ -178,12 +178,16 @@ declare module "openclaw/plugin-sdk/realtime-voice" {
     close(options?: { disposition?: "detach" }): void | Promise<void>;
     /**
      * The provider's own bridge. Not part of the documented SDK: call.ts uses
-     * it, guarded, for notes the model doesn't reply to (OpenAI's sendEvent)
-     * and for tool-result continuation, as the stock voice-call plugin does.
+     * it, guarded, for notes the model doesn't reply to (OpenAI's sendEvent),
+     * for tool-result continuation, as the stock voice-call plugin does, and to
+     * see whether quiet tool results are allowed (the session throws on
+     * suppressResponse when supportsToolResultSuppression is false, as on
+     * Google Live).
      */
     readonly bridge?: {
       sendEvent?(event: unknown): void;
       supportsToolResultContinuation?: boolean;
+      supportsToolResultSuppression?: boolean;
     };
   }
   export function createRealtimeVoiceBridgeSession(p: {

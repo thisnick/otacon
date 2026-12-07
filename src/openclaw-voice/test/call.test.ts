@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { CallMission, type MissionReport } from "../src/call.js";
 import type { Contact } from "../src/config.js";
-import { config, fakeWorkspace, FakeDecisions, FakeDetector, FakeLink, FakeTranscriber, fakeApi, fakeSdk, frame, settle } from "./fakes.js";
+import { config, fakeWorkspace, FakeDecisions, FakeDetector, FakeLink, type FakeSession, FakeTranscriber, fakeApi, fakeSdk, frame, settle } from "./fakes.js";
 
 const BIZ = "+15555550100";
 const NICK: Contact = { id: "nick", name: "Nick", number: "+15555550101" };
@@ -10,7 +10,9 @@ const NICK: Contact = { id: "nick", name: "Nick", number: "+15555550101" };
 beforeEach(() => mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] }));
 afterEach(() => mock.timers.reset());
 
-function setup(o: { direction?: "outbound" | "inbound"; contacts?: Contact[]; cfg?: Record<string, unknown>; menu?: boolean; holdLimitSeconds?: number; live?: boolean } = {}) {
+function setup(
+  o: { direction?: "outbound" | "inbound"; contacts?: Contact[]; cfg?: Record<string, unknown>; menu?: boolean; holdLimitSeconds?: number; live?: boolean; gemini?: boolean } = {},
+) {
   const link = new FakeLink();
   const decisions = new FakeDecisions();
   const transcriber = new FakeTranscriber();
@@ -19,6 +21,18 @@ function setup(o: { direction?: "outbound" | "inbound"; contacts?: Contact[]; cf
     // GPT-Live: the model delegates to the agent and can't call tools.
     sdk.resolveProvider = () => ({ provider: { id: "openai" }, providerConfig: {}, capabilities: { handlesAgentConsult: true, supportsToolCalls: false } }) as any;
     sdk.consultToolsAllow = () => ["read", "memory_search"];
+  }
+  if (o.gemini) {
+    // Gemini Live: a turn-taking model that calls tools, with no raw provider events.
+    sdk.resolveProvider = () =>
+      ({ provider: { id: "google" }, providerConfig: {}, capabilities: { supportsBargeIn: true, handlesInputAudioBargeIn: true, supportsToolCalls: true } }) as any;
+    const createSession = sdk.createSession;
+    sdk.createSession = (params) => {
+      const session = createSession(params) as FakeSession;
+      session.rawEvents = false;
+      session.suppression = false;
+      return session;
+    };
   }
   const { api } = fakeApi();
   const detector = new FakeDetector();
@@ -226,6 +240,38 @@ test("live (GPT-Live): the model gets no tools, and its consults may act on this
   assert.deepEqual(consults[0].toolBindings, { "otacon-voice": { callId: m.id } });
   assert.deepEqual(consults[0].toolsAllow, ["read", "memory_search", "otacon_line"]);
   assert.match(consults[0].extraSystemPrompt, /otacon_line/);
+});
+
+test("Gemini Live: the model calls the call's tools itself, consults through its tool, and goes without notes", async () => {
+  const { s, link, consults } = await connected({ gemini: true, contacts: [NICK] });
+  assert.deepEqual(
+    s.params.tools.map((t: { name: string }) => t.name),
+    ["send_dtmf", "end_call", "openclaw_agent_consult", "call_party", "switch_line", "connect_lines", "drop_line"],
+  );
+  assert.doesNotMatch(s.params.instructions, /every action goes through the OpenClaw agent/);
+  // Google can't take quiet results: the press is reported as done, without suppressResponse.
+  const pressed = await s.tool("send_dtmf", { digits: "1" });
+  assert.equal(link.cmds.filter((c) => c.type === "dtmf").length, 1);
+  assert.deepEqual(pressed.result.pressed, "1");
+  assert.equal(pressed.options, undefined);
+  await s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(consults[0].toolBindings, undefined, "the consult doesn't act on the call");
+  assert.deepEqual(s.toolResults.at(-1)?.result, { text: "Nick prefers 7:30." });
+  assert.deepEqual(s.bridgeEvents, [], "no raw events for a bridge without them");
+});
+
+test("Gemini Live: end_call hangs up after the goodbye", async () => {
+  const { s, link, reports } = await connected({ gemini: true });
+  const ending = s.tool("end_call", { outcome: "done", summary: "Moved to Thursday." });
+  await settle();
+  assert.deepEqual(s.toolResults.at(-1)?.result, { status: "ending" });
+  assert.equal(s.toolResults.at(-1)?.options, undefined);
+  mock.timers.tick(10_000);
+  await ending;
+  await settle();
+  assert.deepEqual(link.cmds.at(-1), { type: "hangup", fields: { call: "c1" } });
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].outcome, "completed");
 });
 
 test("live: the agent presses keys, and ends the call once the model has said goodbye", async () => {

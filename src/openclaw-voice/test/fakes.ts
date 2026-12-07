@@ -89,8 +89,16 @@ export class FakeSession implements BridgeSession {
   bridgeEvents: any[] = [];
   /** Whether the bridge takes interim ("working") tool results. */
   continuation = true;
+  /** Whether the bridge exposes the provider's raw events (OpenAI does; Google Live doesn't). */
+  rawEvents = true;
+  /** Whether the bridge can suppress the reply to a tool result (Google Live's can't). */
+  suppression = true;
   get bridge() {
-    return { sendEvent: (e: unknown) => void this.bridgeEvents.push(e), supportsToolResultContinuation: this.continuation };
+    return {
+      ...(this.rawEvents ? { sendEvent: (e: unknown) => void this.bridgeEvents.push(e) } : {}),
+      supportsToolResultContinuation: this.continuation,
+      supportsToolResultSuppression: this.suppression,
+    };
   }
   /** Text of the silent notes the model got. */
   get notes(): string[] {
@@ -109,6 +117,8 @@ export class FakeSession implements BridgeSession {
     this.userMessages.push(t);
   }
   submitToolResult(callId: string, result: unknown, options?: { suppressResponse?: boolean; willContinue?: boolean }) {
+    // As OpenClaw's session does for a bridge that can't suppress replies.
+    if (options?.suppressResponse && !this.suppression) throw new Error("Realtime provider does not support suppressed tool results");
     this.toolResults.push({ callId, result, options });
   }
   handleBargeIn() {}
