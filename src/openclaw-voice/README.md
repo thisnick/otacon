@@ -75,7 +75,8 @@ its `number` (a Twilio line's is `fromNumber`). `defaultLine` defaults to
 the first line.
 
 The realtime API key comes from `realtime.providers.openai.apiKey` (a
-SecretRef), an OpenAI auth profile, or `OPENAI_API_KEY`.
+SecretRef), an OpenAI auth profile, or `OPENAI_API_KEY`. For Google, see
+[Gemini Live](#gemini-live).
 
 ## GPT-Live models
 
@@ -97,6 +98,33 @@ Every action takes an agent turn, and the navigator's notes don't reach the
 voice model, so realtime models such as `gpt-realtime-2.1` remain the better
 fit for calls that press keys or hand off. `gpt-live-1-codex` (the ChatGPT
 sign-in route) ignores the agent's persona.
+
+## Gemini Live
+
+`"realtime": { "provider": "google", "providers": { "google": { "model": "gemini-4-live" } } }`
+uses Google's Gemini Live through OpenClaw's Google provider. Like
+`gpt-realtime-2.1`, it takes turns and calls tools itself: the keypad, ending
+the call, calling a contact, the line tools, and the consult tool for the
+agent. Use OpenClaw 2026.12.4 or later for `gemini-4-live`; without a model,
+the provider uses its default (`gemini-3.1-flash-live-preview`), which stops
+talking while a tool runs. Setting `providers.google.thinkingLevel` (`low` or
+above) makes every tool run in the background and moves the end of each reply
+to when Gemini goes idle, which delays joining lines.
+
+The key comes from `realtime.providers.google.apiKey` (a SecretRef),
+`models.providers.google.apiKey`, or `GEMINI_API_KEY` / `GOOGLE_API_KEY`.
+
+Three things differ from OpenAI's realtime models:
+
+- Tool results can't be quiet: Gemini may say something after pressing keys,
+  and may start to speak after `end_call`, which the hangup cuts off. OpenAI's
+  models stay silent.
+- The navigator's notes (what it pressed, and when a person takes over) don't
+  reach the voice model: OpenClaw's Google bridge has no way to add them
+  without making the model reply.
+- The navigator's live transcript still uses OpenAI: it needs
+  `menu.transcription.apiKey`, `realtime.providers.openai.apiKey` or
+  `OPENAI_API_KEY`.
 
 Each call runs in an OpenClaw session, where its consults happen, chosen as
 the stock voice-call plugin chooses it. With `sessionScope: "per-phone"`

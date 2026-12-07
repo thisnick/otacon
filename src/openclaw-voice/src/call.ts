@@ -877,7 +877,9 @@ export class CallMission {
   private async onToolCall(ev: ToolCallEvent, session: BridgeSession) {
     const callId = ev.callId ?? ev.itemId ?? "";
     const args = ev.args ?? {};
-    const reply = (result: unknown, quiet = false) => session.submitToolResult(callId, result, quiet ? { suppressResponse: true } : undefined);
+    // Quiet results need a bridge that can suppress the model's reply; Google Live's can't.
+    const quietOk = session.bridge?.supportsToolResultSuppression !== false;
+    const reply = (result: unknown, quiet = false) => session.submitToolResult(callId, result, quiet && quietOk ? { suppressResponse: true } : undefined);
     this.debug(`tool ${ev.name} ${JSON.stringify(args).slice(0, 200)}`);
     try {
       switch (ev.name) {
