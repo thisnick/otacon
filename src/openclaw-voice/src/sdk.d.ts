@@ -61,8 +61,11 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     runtime: PluginRuntime;
     logger: PluginLogger;
     /** The managed plugin instance's lifecycle; absent on hosts without one. */
-    lifecycle?: { runInBackgroundContext?<T>(run: () => T): T };
-    registerTool(factory: AgentTool | ((ctx: ToolContext) => AgentTool | AgentTool[] | null)): void;
+    lifecycle?: { signal?: AbortSignal; runInBackgroundContext?<T>(run: () => T): T };
+    registerTool(
+      factory: AgentTool | ((ctx: ToolContext) => AgentTool | AgentTool[] | null),
+      opts?: { name?: string; names?: string[]; optional?: boolean },
+    ): void;
     registerGatewayMethod(
       method: string,
       handler: (opts: GatewayMethodOptions) => void | Promise<void>,

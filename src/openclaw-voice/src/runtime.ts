@@ -256,7 +256,7 @@ export class OtaconVoiceRuntime {
     const m = missionId ? live.find((x) => x.id === missionId) : live[0];
     if (!m) throw new Error(missionId ? `no call ${missionId} in progress` : "no call in progress");
     if (action === "stop") {
-      m.stopListeners();
+      this.run(() => m.stopListeners());
       return { listening: false, note: "Hung up the listening call; the call carries on." };
     }
     const cfg = this.config.listen;
@@ -266,7 +266,7 @@ export class OtaconVoiceRuntime {
     const status = m.status;
     const intro = `Listening to the call with ${status.party.name}.`;
     const listener = await this.run(() => slot.link!.listen!(cfg.to, intro));
-    m.addListener(this.config.ownerName, listener);
+    this.run(() => m.addListener(this.config.ownerName, listener));
     return { listening: true, note: `Calling ${this.config.ownerName} to listen in. Hanging up ends only the listening call.` };
   }
 
@@ -274,14 +274,14 @@ export class OtaconVoiceRuntime {
   async lineAction(missionId: string, action: string, args: Record<string, unknown>): Promise<unknown> {
     const m = this.live().find((x) => x.id === missionId);
     if (!m) return { error: `call ${missionId} isn't in progress` };
-    return m.lineAction(action, args);
+    return this.run(() => m.lineAction(action, args));
   }
 
   endCall(missionId?: string) {
     const live = this.live();
     const m = missionId ? live.find((x) => x.id === missionId) : live.length === 1 ? live[0] : undefined;
     if (!m) return false;
-    m.finish("ended_by_agent", "Ended at the agent's request.", { lastWords: true });
+    void this.run(() => m.finish("ended_by_agent", "Ended at the agent's request.", { lastWords: true }));
     return true;
   }
 
