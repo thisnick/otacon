@@ -1,15 +1,20 @@
-// Types for the parts of the OpenClaw plugin SDK this plugin uses. The SDK
-// ships no type declarations for these entry points (2026.10.3), so these are
-// written from the compiled SDK; keep them minimal.
+// Types for the parts of the OpenClaw plugin SDK this plugin uses, matching
+// OpenClaw 2026.12.18. The package keeps `openclaw` as an optional peer
+// dependency (not installed at build time), and several subpaths
+// (`realtime-voice`, `realtime-voice-provider`, `file-access-runtime`) ship
+// JavaScript without `.d.ts` files, so these declarations stay minimal and
+// aligned with the official SDK exports.
 
 declare module "openclaw/plugin-sdk/plugin-entry" {
+  import type { AgentToolResult } from "openclaw/plugin-sdk/tool-results";
+
   export interface PluginLogger {
     debug?(msg: string): void;
     info(msg: string): void;
     warn(msg: string): void;
     error(msg: string): void;
   }
-  export interface ToolContext {
+  export interface OpenClawPluginToolContext {
     sessionKey?: string;
     sessionId?: string;
     agentId?: string;
@@ -20,11 +25,7 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     /** Out-of-band plugin-owned bindings attached by the run initiator. */
     toolBindings?: Readonly<Record<string, unknown>>;
   }
-  export interface AgentToolResult {
-    content: { type: "text"; text: string }[];
-    details?: unknown;
-  }
-  export interface AgentTool {
+  export interface AnyAgentTool {
     name: string;
     label?: string;
     description: string;
@@ -35,14 +36,18 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     params: any;
     respond(ok: boolean, payload?: unknown, error?: unknown): void;
   }
-  export interface ServiceContext {
+  export interface OpenClawPluginServiceContext {
     config: unknown;
+    workspaceDir?: string;
     stateDir: string;
     logger: PluginLogger;
     serviceHealth?: { reportFailure(err: unknown): void; clearFailure(): void };
   }
   export interface AgentRuntime {
     defaults: { provider: string; model: string };
+    resolveAgentDir?(cfg: unknown, agentId: string): string;
+    resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
+    resolveAgentIdentity(cfg: unknown, agentId: string): unknown;
     resolveThinkingDefault?(p: { cfg: unknown; provider: string; model: string }): string | undefined;
     [key: string]: unknown;
   }
@@ -85,18 +90,18 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     };
     [key: string]: unknown;
   }
-  export interface PluginApi {
+  export interface OpenClawPluginApi {
     id: string;
-    rootDir: string;
+    rootDir?: string;
     registrationMode: string;
     config: any;
-    pluginConfig: unknown;
+    pluginConfig?: Record<string, unknown>;
     runtime: PluginRuntime;
     logger: PluginLogger;
     /** The managed plugin instance's lifecycle; absent on hosts without one. */
     lifecycle?: { signal?: AbortSignal; runInBackgroundContext?<T>(run: () => T): T };
     registerTool(
-      factory: AgentTool | ((ctx: ToolContext) => AgentTool | AgentTool[] | null),
+      factory: AnyAgentTool | ((ctx: OpenClawPluginToolContext) => AnyAgentTool | AnyAgentTool[] | null | undefined),
       opts?: { name?: string; names?: string[]; optional?: boolean },
     ): void;
     registerGatewayMethod(
@@ -106,8 +111,8 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     ): void;
     registerService(service: {
       id: string;
-      start(ctx: ServiceContext): void | Promise<void>;
-      stop?(ctx: ServiceContext): void | Promise<void>;
+      start(ctx: OpenClawPluginServiceContext): void | Promise<void>;
+      stop?(ctx: OpenClawPluginServiceContext): void | Promise<void>;
     }): void;
     /** HTTP routes on the gateway; auth "plugin": the plugin checks requests itself. */
     registerHttpRoute(params: {
@@ -127,7 +132,7 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     name: string;
     description: string;
     configSchema?: { parse(value: unknown): unknown };
-    register(api: PluginApi): void;
+    register(api: OpenClawPluginApi): void;
   }): unknown;
 }
 
@@ -136,12 +141,7 @@ declare module "openclaw/plugin-sdk/routing" {
   export function parseAgentSessionKey(key: string): { agentId: string; rest: string } | null;
 }
 
-declare module "openclaw/plugin-sdk/agent-runtime" {
-  export function resolveAgentIdentity(cfg: unknown, agentId: string): unknown;
-  export function resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
-}
-
-declare module "openclaw/plugin-sdk/security-runtime" {
+declare module "openclaw/plugin-sdk/file-access-runtime" {
   /** Reads confined to rootDir */
   export function root(rootDir: string): Promise<{ readText(file: string): Promise<string> }>;
 }
@@ -162,7 +162,10 @@ declare module "openclaw/plugin-sdk/session-store-runtime" {
 }
 
 declare module "openclaw/plugin-sdk/tool-results" {
-  import type { AgentToolResult } from "openclaw/plugin-sdk/plugin-entry";
+  export interface AgentToolResult<T = unknown> {
+    content: { type: "text"; text: string }[];
+    details: T;
+  }
   export function jsonResult(payload: unknown): AgentToolResult;
 }
 
@@ -185,14 +188,14 @@ declare module "openclaw/plugin-sdk/realtime-voice" {
     providerConfig: Record<string, unknown>;
     capabilities?: unknown;
   }
-  export function resolveConfiguredRealtimeVoiceProvider(p: {
+  export function resolveConfiguredRealtimeVoiceProviderAsync(p: {
     configuredProviderId?: string;
     providerConfigs?: Record<string, unknown>;
     cfg: unknown;
     agentId?: string;
     surface?: string;
     useProviderDefaultModel?: boolean;
-  }): ResolvedProvider;
+  }): Promise<ResolvedProvider>;
 
   export interface ToolCallEvent {
     itemId?: string;

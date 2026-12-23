@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import type { AgentTool, PluginApi, ToolContext } from "openclaw/plugin-sdk/plugin-entry";
+import type { AnyAgentTool, OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { LINE_BINDING } from "../src/call.js";
 import { registerOtaconVoice } from "../src/register.js";
 import { OtaconVoiceRuntime } from "../src/runtime.js";
 import { FakeLink, fakeApi, fakeSdk, logger, settle } from "./fakes.js";
 
 type ToolRegistration = {
-  factory: AgentTool | ((ctx: ToolContext) => AgentTool | AgentTool[] | null);
+  factory: AnyAgentTool | ((ctx: OpenClawPluginToolContext) => AnyAgentTool | AnyAgentTool[] | null | undefined);
   opts?: { name?: string; names?: string[]; optional?: boolean };
 };
 
@@ -21,7 +21,7 @@ type ServiceRegistration = {
 
 const jsonResult = (payload: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(payload) }], details: payload });
 
-function makeHarness(pluginConfig: Record<string, unknown>, opts: { lifecycle?: PluginApi["lifecycle"] } = {}) {
+function makeHarness(pluginConfig: Record<string, unknown>, opts: { lifecycle?: OpenClawPluginApi["lifecycle"] } = {}) {
   const { api, events, passiveEvents, sessionEvents, capturedTargets, wakes } = fakeApi();
   api.pluginConfig = pluginConfig;
   if (opts.lifecycle) api.lifecycle = opts.lifecycle;
@@ -56,7 +56,7 @@ function makeHarness(pluginConfig: Record<string, unknown>, opts: { lifecycle?: 
       }),
   });
 
-  const tool = (name: string, ctx: ToolContext = {}) => {
+  const tool = (name: string, ctx: OpenClawPluginToolContext = {}) => {
     for (const reg of tools) {
       const built = typeof reg.factory === "function" ? reg.factory(ctx) : reg.factory;
       for (const item of Array.isArray(built) ? built : built ? [built] : []) {
@@ -97,7 +97,7 @@ test("every tool factory declares its name in registerTool options (required for
     assert.equal(typeof reg.factory, "function");
     const name = reg.opts?.name;
     assert.ok(name, "registerTool must pass { name } so OpenClaw can adopt live gateway tools into prepared registries");
-    const built = (reg.factory as (ctx: ToolContext) => AgentTool)({});
+    const built = (reg.factory as (ctx: OpenClawPluginToolContext) => AnyAgentTool)({});
     assert.equal(built.name, name);
     declared.push(name);
   }

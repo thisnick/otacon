@@ -27,7 +27,7 @@ jobs:
           pnpm --filter @otacon-fleet/otacon-cli run build
           (cd src/cli && npm pack --dry-run)
       - name: OpenClaw SDK for the plugin's regression test
-        run: npm install --prefix "$RUNNER_TEMP/openclaw-sdk" --ignore-scripts --no-audit --no-fund openclaw@2026.11.1
+        run: npm install --prefix "$RUNNER_TEMP/openclaw-sdk" --ignore-scripts --no-audit --no-fund openclaw@2026.12.18
       - name: OpenClaw plugin
         env:
           OPENCLAW_TEST_SDK_ROOT: ${{ runner.temp }}/openclaw-sdk/node_modules/openclaw

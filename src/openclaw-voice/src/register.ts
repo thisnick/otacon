@@ -1,4 +1,5 @@
-import type { AgentToolResult, PluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { AgentToolResult } from "openclaw/plugin-sdk/tool-results";
 import type { IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { LINE_BINDING, type RealtimeSdk } from "./call.js";
@@ -110,10 +111,10 @@ function agentFromSessionKey(key?: string): string | undefined {
 export interface RegisterDeps {
   jsonResult(payload: unknown): AgentToolResult;
   sdk: RealtimeSdk;
-  createRuntime?: (api: PluginApi, config: OtaconVoiceConfig, transcriptsDir: string) => OtaconVoiceRuntime;
+  createRuntime?: (api: OpenClawPluginApi, config: OtaconVoiceConfig, transcriptsDir: string) => OtaconVoiceRuntime;
 }
 
-export function registerOtaconVoice(api: PluginApi, deps: RegisterDeps) {
+export function registerOtaconVoice(api: OpenClawPluginApi, deps: RegisterDeps) {
   const { config, errors } = parseConfig(api.pluginConfig ?? {});
   if (!config || !config.enabled) {
     if (errors.length) api.logger.warn(`[otacon-voice] disabled: ${errors.join("; ")}`);
