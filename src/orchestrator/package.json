@@ -1,6 +1,6 @@
 {
   "name": "orchestrator",
-  "version": "3.0.0",
+  "version": "3.5.0",
   "type": "module",
   "private": true,
   "scripts": {

@@ -1,5 +1,11 @@
 # orchestrator
 
+## 3.5.0
+
+### Patch Changes
+
+- Changes since 3.0.0 with no changeset of their own: src/openclaw-voice/package.json.
+
 ## 3.0.0
 
 ### Patch Changes
