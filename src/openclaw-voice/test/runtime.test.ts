@@ -9,10 +9,10 @@ import { config, FakeLink, fakeApi, fakeSdk, fakeSecrets, logs, settle } from ".
 
 const ALLOWED = "+15555550102";
 
-function setup(extra: Record<string, unknown> = {}, transcriptsDir?: string) {
+function setup(extra: Record<string, unknown> = {}, transcriptsDir?: string, apiMode: "modern" | "legacy" = "modern") {
   const link = new FakeLink();
   const { sdk, sessions, consults } = fakeSdk();
-  const { api, events, wakes } = fakeApi();
+  const { api, events, passiveEvents, sessionEvents, capturedTargets, wakes } = fakeApi({ mode: apiMode });
   link.handler = (type, f) => {
     if (type === "answer") {
       link.call("call.state", { id: f.call, state: "active", direction: "incoming" });
@@ -29,7 +29,7 @@ function setup(extra: Record<string, unknown> = {}, transcriptsDir?: string) {
     createDetector: async () => null,
     transcriptsDir,
   });
-  return { rt, link, sdk, sessions, events, wakes, consults, api };
+  return { rt, link, sdk, sessions, events, passiveEvents, sessionEvents, capturedTargets, wakes, consults, api };
 }
 
 /** Place a call to Luigi's, hear one line, and let it end. */
@@ -361,7 +361,113 @@ test("the owner's call: the first consult gets their latest messages, and the ca
   s.sessions[0].transcript("user", "Bye!");
   await settle();
   assert.equal(s.events.length, 1);
+  assert.equal(s.passiveEvents.length, 1);
+  assert.equal(s.sessionEvents.length, 0);
+  assert.equal(s.capturedTargets.length, 0, "owner inbound calls never capture a wake target");
   assert.equal(s.events[0].sessionKey, chat);
   assert.equal(s.wakes.length, 0, "the owner was on the call; the note waits for the chat's next turn");
+  s.rt.stop();
+});
+
+test("reporting: outbound calls capture target before detaching and wake via enqueueSessionEvent without requestHeartbeatNow", async () => {
+  const s = setup();
+  await s.rt.start();
+  const id = await oneCall(s, "Confirmed, pack and play added.");
+  assert.equal(s.capturedTargets.length, 1);
+  assert.deepEqual(
+    { agentId: s.capturedTargets[0].agentId, sessionKey: s.capturedTargets[0].sessionKey },
+    { agentId: "main", sessionKey: "agent:main:chat-1" },
+  );
+  assert.equal(s.passiveEvents.length, 0, "does not double-enqueue into passive system events");
+  assert.equal(s.sessionEvents.length, 1);
+  assert.equal(s.sessionEvents[0].agentId, "main");
+  assert.equal(s.sessionEvents[0].sessionKey, "agent:main:chat-1");
+  assert.equal(s.sessionEvents[0].contextKey, `otacon-voice:${id}`);
+  assert.equal(s.sessionEvents[0].expectedTarget, s.capturedTargets[0].target);
+  assert.equal(s.sessionEvents[0].createIfMissing, undefined, "existing requester session does not set createIfMissing");
+  assert.match(s.sessionEvents[0].text, /Confirmed, pack and play added\./);
+  s.rt.stop();
+});
+
+test("reporting: inbound non-owner calls set createIfMissing and derive agentId from inboundSessionKey", async () => {
+  const chat = "agent:eta:whatsapp:group:120363408200141835@g.us";
+  const s = setup({ agentId: "main", inboundSessionKey: chat });
+  await s.rt.start();
+  s.link.call("call.incoming", { id: "i1", number: ALLOWED, direction: "incoming", state: "incoming" });
+  await settle();
+  assert.equal(s.capturedTargets.length, 1);
+  assert.equal(s.capturedTargets[0].agentId, "eta", "agentId matches the session key owner");
+  assert.equal(s.capturedTargets[0].sessionKey, chat);
+  s.sessions[0].transcript("user", "Calling about the delivery");
+  s.link.call("call.ended", { id: "i1" }, "remote");
+  await settle();
+  s.sessions[0].transcript("user", "Bye!");
+  await settle();
+  assert.equal(s.sessionEvents.length, 1);
+  assert.equal(s.sessionEvents[0].agentId, "eta");
+  assert.equal(s.sessionEvents[0].sessionKey, chat);
+  assert.equal(s.sessionEvents[0].expectedTarget, s.capturedTargets[0].target);
+  assert.equal(s.sessionEvents[0].createIfMissing, true);
+  s.rt.stop();
+});
+
+test("reporting: target capture failure at call start retries on end; rejected/failed receipts log warnings", async () => {
+  const s = setup();
+  let captures = 0;
+  const origCapture = s.api.runtime.system.captureSessionEventTarget!;
+  s.api.runtime.system.captureSessionEventTarget = async (agentId: string, sessionKey: string) => {
+    captures++;
+    if (captures === 1) throw new Error("transient sqlite busy");
+    return origCapture(agentId, sessionKey);
+  };
+  const origEnqueue = s.api.runtime.system.enqueueSessionEvent!;
+  s.api.runtime.system.enqueueSessionEvent = (text: string, o: any) => {
+    origEnqueue(text, o);
+    return {
+      id: "evt-fail",
+      cancel: () => false,
+      accepted: Promise.resolve({ ok: true as const }),
+      settled: Promise.resolve({ status: "failed" as const, error: "delivery route down" }),
+    };
+  };
+  await s.rt.start();
+  logs.length = 0;
+  const id = await oneCall(s, "See you Sunday.");
+  assert.equal(captures, 2, "retried target capture on mission end");
+  assert.equal(s.sessionEvents.length, 1);
+  assert.equal(s.sessionEvents[0].expectedTarget, s.capturedTargets[0].target);
+  assert.ok(logs.some((l) => l.includes("could not capture session target") && l.includes("transient sqlite busy")), logs.join("\n"));
+  assert.ok(logs.some((l) => l.includes(`call report turn for ${id} failed: delivery route down`)), logs.join("\n"));
+
+  // Also check rejected admission (accepted.ok === false).
+  s.api.runtime.system.enqueueSessionEvent = (text: string, o: any) => {
+    origEnqueue(text, o);
+    return {
+      id: "evt-reject",
+      cancel: () => false,
+      accepted: Promise.resolve({ ok: false as const, error: "session was reset" }),
+      settled: Promise.resolve({ status: "cancelled" as const }),
+    };
+  };
+  logs.length = 0;
+  const id2 = await oneCall(s, "Hello again.");
+  assert.ok(logs.some((l) => l.includes(`could not report call ${id2}: session was reset`)), logs.join("\n"));
+  s.rt.stop();
+});
+
+test("reporting: falls back to enqueueSystemEvent + requestHeartbeatNow on older OpenClaw hosts", async () => {
+  const s = setup({}, undefined, "legacy");
+  await s.rt.start();
+  const id = await oneCall(s, "Table ready at 7.");
+  assert.equal(s.passiveEvents.length, 1);
+  assert.equal(s.passiveEvents[0].sessionKey, "agent:main:chat-1");
+  assert.equal(s.passiveEvents[0].contextKey, `otacon-voice:${id}`);
+  assert.equal(s.wakes.length, 1);
+  assert.deepEqual(s.wakes[0], {
+    sessionKey: "agent:main:chat-1",
+    agentId: "main",
+    reason: "otacon-voice call ended",
+    source: "other",
+  });
   s.rt.stop();
 });

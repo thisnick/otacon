@@ -7,7 +7,7 @@ import { AsyncResource } from "node:async_hooks";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { PluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { PluginApi, SessionEventTarget } from "openclaw/plugin-sdk/plugin-entry";
 import { CallMission, type CallContext, type MenuDeps, type MissionReport, type Party, type RealtimeSdk, type SpeechDetectorLike } from "./call.js";
 import { isE164, type Contact, type LineConfig, type OtaconVoiceConfig } from "./config.js";
 import type { LineLink } from "./line.js";
@@ -33,6 +33,17 @@ export interface StartCall {
   holdLimitSeconds?: number;
   /** The line to call from (default: config.defaultLine) */
   line?: string;
+  /** Group conversation facts from the initiating tool turn, forwarded on wake */
+  groupChannel?: string;
+  groupSpace?: string;
+}
+
+/** Captured routing state for delivering a call's final report back to its session. */
+interface ReportDelivery {
+  target?: Promise<SessionEventTarget | undefined>;
+  createIfMissing?: boolean;
+  groupChannel?: string;
+  groupSpace?: string;
 }
 
 /** One configured line: its link, its speech detector, its call. */
@@ -53,6 +64,7 @@ export class OtaconVoiceRuntime {
    */
   private home?: AsyncResource;
   private recent: MissionReport[] = [];
+  private reportDeliveries = new Map<string, ReportDelivery>();
 
   constructor(
     private api: PluginApi,
@@ -228,6 +240,13 @@ export class OtaconVoiceRuntime {
     if (!slot.link?.open) throw new Error(`line ${id} isn't connected`);
     if (this.busy(slot)) throw new Error(`a call is already in progress on line ${id}`);
     if (!isE164(req.to)) throw new Error("`to` must be an E.164 number like +15551234567");
+    const reportTarget = this.reportTargetKey(req.agentId, req.requesterSessionKey);
+    // Capture the originating session target before detaching into the call's
+    // background context, so OpenClaw keeps its generation, delivery route, and
+    // caller authority when the call ends minutes later.
+    const capturedTarget = await this.captureReportTarget(reportTarget.agentId, reportTarget.sessionKey);
+    if (!slot.link?.open) throw new Error(`line ${id} isn't connected`);
+    if (this.busy(slot)) throw new Error(`a call is already in progress on line ${id}`);
     const contacts = [...this.config.contacts, ...(req.contacts ?? [])];
     const known = contacts.find((c) => c.number === req.to);
     const party: Party = { name: req.name?.trim() || known?.name || req.to, number: req.to, role: "primary" };
@@ -242,6 +261,12 @@ export class OtaconVoiceRuntime {
       holdLimitSeconds:
         req.holdLimitSeconds === undefined ? undefined : Math.min(Math.max(10, Math.round(req.holdLimitSeconds)), this.config.maxCallSeconds),
       menu: this.menu,
+    });
+    this.reportDeliveries.set(mission.id, {
+      target: capturedTarget ? Promise.resolve(capturedTarget) : undefined,
+      createIfMissing: !req.requesterSessionKey,
+      groupChannel: req.groupChannel,
+      groupSpace: req.groupSpace,
     });
     this.run(() => mission.start());
     return { missionId: mission.id };
@@ -376,15 +401,23 @@ export class OtaconVoiceRuntime {
     }
     const known = this.config.contacts.find((c) => c.number === number);
     this.api.logger.info(`[otacon-voice] line ${slot.config.id}: answering ${known?.name ?? number}`);
+    const agentId = this.config.agentId ?? "main";
     const mission = this.newMission(slot, {
       direction: "inbound",
       party: { name: known?.name ?? number, number, role: "primary" },
       contacts: this.config.contacts,
-      agentId: this.config.agentId ?? "main",
+      agentId,
       requesterSessionKey: this.config.inboundSessionKey,
       inboundCallId: msg.call.id,
     });
-    mission.start();
+    if (!isOwnerNumber(this.api.config, number) && typeof this.api.runtime.system.enqueueSessionEvent === "function") {
+      const target = this.reportTargetKey(agentId, this.config.inboundSessionKey);
+      this.reportDeliveries.set(mission.id, {
+        target: this.run(() => this.captureReportTarget(target.agentId, target.sessionKey)),
+        createIfMissing: true,
+      });
+    }
+    this.run(() => mission.start());
   }
 
   /**
@@ -438,10 +471,84 @@ export class OtaconVoiceRuntime {
     return r ? { callId: id, transcript: formatSavedReport(r) } : null;
   }
 
+  private reportTargetKey(agentId: string, requesterSessionKey?: string): { agentId: string; sessionKey: string } {
+    const sessionKey = requesterSessionKey ?? `agent:${agentId}:main`;
+    const owner = this.sdk.sessionKeys.parseAgentSessionKey(sessionKey)?.agentId;
+    return { agentId: owner ?? agentId, sessionKey };
+  }
+
+  private async captureReportTarget(agentId: string, sessionKey: string): Promise<SessionEventTarget | undefined> {
+    const system = this.api.runtime.system;
+    if (typeof system.enqueueSessionEvent !== "function" || typeof system.captureSessionEventTarget !== "function") {
+      return undefined;
+    }
+    try {
+      return await system.captureSessionEventTarget(agentId, sessionKey);
+    } catch (err) {
+      this.api.logger.warn(`[otacon-voice] could not capture session target for ${sessionKey}: ${String(err)}`);
+      return undefined;
+    }
+  }
+
+  private enqueuePassiveReport(missionId: string, text: string, target: { sessionKey: string; agentId: string }) {
+    try {
+      this.api.runtime.system.enqueueSystemEvent(text, {
+        sessionKey: target.sessionKey,
+        agentId: target.agentId,
+        contextKey: `otacon-voice:${missionId}`,
+      });
+    } catch (err) {
+      this.api.logger.warn(`[otacon-voice] could not report call ${missionId}: ${String(err)}`);
+    }
+  }
+
+  private async deliverSessionEvent(
+    report: MissionReport,
+    p: { agentId: string; sessionKey: string; text: string; delivery?: ReportDelivery },
+  ) {
+    const system = this.api.runtime.system;
+    if (typeof system.enqueueSessionEvent !== "function") return;
+    try {
+      let expectedTarget = p.delivery?.target ? await p.delivery.target : undefined;
+      if (!expectedTarget && typeof system.captureSessionEventTarget === "function") {
+        expectedTarget = await this.captureReportTarget(p.agentId, p.sessionKey);
+      }
+      const createIfMissing = p.delivery?.createIfMissing ?? (report.direction === "inbound" || !report.requesterSessionKey);
+      const receipt = system.enqueueSessionEvent(p.text, {
+        agentId: p.agentId,
+        sessionKey: p.sessionKey,
+        contextKey: `otacon-voice:${report.missionId}`,
+        ...(expectedTarget ? { expectedTarget } : {}),
+        ...(createIfMissing ? { createIfMissing: true } : {}),
+        ...(p.delivery?.groupChannel ? { groupChannel: p.delivery.groupChannel } : {}),
+        ...(p.delivery?.groupSpace ? { groupSpace: p.delivery.groupSpace } : {}),
+      });
+      const accepted = await receipt.accepted;
+      if (!accepted.ok) {
+        this.api.logger.warn(
+          `[otacon-voice] could not report call ${report.missionId}: ${accepted.error ?? "session event rejected"}`,
+        );
+        return;
+      }
+      const outcome = await receipt.settled;
+      if (outcome.status !== "completed") {
+        this.api.logger.warn(
+          `[otacon-voice] call report turn for ${report.missionId} ${outcome.status}${outcome.error ? `: ${outcome.error}` : ""}`,
+        );
+      } else if (outcome.deliveryError) {
+        this.api.logger.warn(`[otacon-voice] call report delivery for ${report.missionId} failed: ${outcome.deliveryError}`);
+      }
+    } catch (err) {
+      this.api.logger.warn(`[otacon-voice] could not report call ${report.missionId}: ${String(err)}`);
+    }
+  }
+
   private onMissionEnd(report: MissionReport) {
     this.recent.unshift(report);
     this.recent.length = Math.min(this.recent.length, 20);
-    const sessionKey = report.requesterSessionKey ?? `agent:${report.agentId}:main`;
+    const delivery = this.reportDeliveries.get(report.missionId);
+    this.reportDeliveries.delete(report.missionId);
+    const { agentId, sessionKey } = this.reportTargetKey(report.agentId, report.requesterSessionKey);
     const savedAt = this.save(report);
     const text = formatReport(report, { savedAt });
     this.api.logger.info(
@@ -451,9 +558,24 @@ export class OtaconVoiceRuntime {
     // runs a turn with its own tools, which can replace a CLI runtime's
     // conversation for the chat; the note waits for the chat's next turn.
     const wake = !(report.direction === "inbound" && report.party.number && isOwnerNumber(this.api.config, report.party.number));
+    if (!wake) {
+      this.enqueuePassiveReport(report.missionId, text, { sessionKey, agentId });
+      return;
+    }
+    const system = this.api.runtime.system;
+    if (typeof system.enqueueSessionEvent === "function") {
+      void this.run(() => this.deliverSessionEvent(report, { agentId, sessionKey, text, delivery }));
+      return;
+    }
     try {
-      this.api.runtime.system.enqueueSystemEvent(text, { sessionKey, contextKey: `otacon-voice:${report.missionId}` });
-      if (wake) this.api.runtime.system.requestHeartbeatNow({ sessionKey, agentId: report.agentId, reason: "otacon-voice call ended", source: "other" });
+      system.enqueueSystemEvent(text, { sessionKey, agentId, contextKey: `otacon-voice:${report.missionId}` });
+      if (typeof system.requestHeartbeatNow === "function") {
+        system.requestHeartbeatNow({ sessionKey, agentId, reason: "otacon-voice call ended", source: "other" });
+      } else {
+        this.api.logger.warn(
+          `[otacon-voice] reported call ${report.missionId} passively: host has neither enqueueSessionEvent nor requestHeartbeatNow`,
+        );
+      }
     } catch (err) {
       this.api.logger.warn(`[otacon-voice] could not report call ${report.missionId}: ${String(err)}`);
     }

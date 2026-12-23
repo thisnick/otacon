@@ -137,6 +137,8 @@ export function registerOtaconVoice(api: PluginApi, deps: RegisterDeps) {
     sessionKey?: string;
     holdLimitMinutes?: number;
     line?: string;
+    groupChannel?: string;
+    groupSpace?: string;
   }) => {
     const rt = activeRuntime();
     if (!rt) throw new Error("otacon-voice is not running in this process");
@@ -157,6 +159,8 @@ export function registerOtaconVoice(api: PluginApi, deps: RegisterDeps) {
       sessionKey: args.sessionKey,
       holdLimitSeconds: hold === undefined ? undefined : hold * 60,
       line: args.line,
+      groupChannel: args.groupChannel,
+      groupSpace: args.groupSpace,
     });
   };
 
@@ -179,8 +183,10 @@ export function registerOtaconVoice(api: PluginApi, deps: RegisterDeps) {
               sessionKey: p.sessionKey,
               holdLimitMinutes: p.holdLimitMinutes,
               line: p.line,
-              agentId: ctx.agentId,
+              agentId: ctx.agentId ?? agentFromSessionKey(ctx.sessionKey),
               requesterSessionKey: ctx.sessionKey,
+              groupChannel: ctx.groupChannel,
+              groupSpace: ctx.groupSpace,
             });
             return jsonResult({
               callId: r.missionId,
