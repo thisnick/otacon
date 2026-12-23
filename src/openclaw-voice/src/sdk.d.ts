@@ -15,6 +15,8 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     agentId?: string;
     senderIsOwner?: boolean;
     messageChannel?: string;
+    groupChannel?: string;
+    groupSpace?: string;
     /** Out-of-band plugin-owned bindings attached by the run initiator. */
     toolBindings?: Readonly<Record<string, unknown>>;
   }
@@ -44,11 +46,42 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     resolveThinkingDefault?(p: { cfg: unknown; provider: string; model: string }): string | undefined;
     [key: string]: unknown;
   }
+  /** Opaque destination handle returned by api.runtime.system.captureSessionEventTarget. */
+  export type SessionEventTarget = Readonly<Record<string, never>>;
+  export interface SessionEventReceipt {
+    id: string;
+    cancel(): boolean;
+    accepted: Promise<{ ok: true } | { ok: false; error?: string; cause?: unknown }>;
+    settled: Promise<{
+      status: "completed" | "failed" | "cancelled";
+      error?: string;
+      deliveryError?: string;
+      delivered?: boolean;
+      executionStarted?: boolean;
+      previouslyCommitted?: boolean;
+    }>;
+  }
   export interface PluginRuntime {
     agent: AgentRuntime;
     system: {
-      enqueueSystemEvent(text: string, opts: { sessionKey: string; contextKey?: string }): boolean;
-      requestHeartbeatNow(opts?: { sessionKey?: string; agentId?: string; reason?: string; source?: string }): void;
+      enqueueSystemEvent(text: string, opts: { sessionKey: string; agentId?: string; contextKey?: string }): boolean;
+      captureSessionEventTarget?(agentId: string, sessionKey: string): Promise<SessionEventTarget>;
+      enqueueSessionEvent?(
+        text: string,
+        opts: {
+          agentId: string;
+          sessionKey: string;
+          contextKey?: string;
+          expectedTarget?: SessionEventTarget;
+          createIfMissing?: boolean;
+          groupSpace?: string;
+          groupParentId?: string;
+          groupChannel?: string;
+          abortSignal?: AbortSignal;
+        },
+      ): SessionEventReceipt;
+      /** Removed in OpenClaw 2026.12; kept optional for older hosts. */
+      requestHeartbeatNow?(opts?: { sessionKey?: string; agentId?: string; reason?: string; source?: string }): void;
     };
     [key: string]: unknown;
   }

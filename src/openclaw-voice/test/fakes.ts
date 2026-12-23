@@ -2,6 +2,7 @@ import { AsyncResource } from "node:async_hooks";
 // Test doubles: an otacon link without a socket, a realtime SDK whose
 // sessions record what they're sent, and a speech detector with a dial.
 
+import type { SessionEventReceipt, SessionEventTarget } from "openclaw/plugin-sdk/plugin-entry";
 import type { BridgeSession } from "openclaw/plugin-sdk/realtime-voice";
 import type { RealtimeSdk, SpeechDetectorLike } from "../src/call.js";
 import type { SessionKeySdk } from "../src/session.js";
@@ -222,11 +223,76 @@ export function config(extra: Record<string, unknown> = {}): OtaconVoiceConfig {
   return config!;
 }
 
-export function fakeApi() {
-  const events: { text: string; sessionKey: string }[] = [];
+export interface RecordedSessionEvent {
+  text: string;
+  agentId: string;
+  sessionKey: string;
+  contextKey?: string;
+  expectedTarget?: SessionEventTarget;
+  createIfMissing?: boolean;
+  groupChannel?: string;
+  groupSpace?: string;
+}
+
+export function fakeApi(opts: { mode?: "modern" | "legacy" } = {}) {
+  const mode = opts.mode ?? "modern";
+  /** All reported call texts (session events on modern hosts, system events on legacy/passive paths). */
+  const events: { text: string; sessionKey: string; agentId?: string; contextKey?: string }[] = [];
+  const passiveEvents: { text: string; sessionKey: string; agentId?: string; contextKey?: string }[] = [];
+  const sessionEvents: RecordedSessionEvent[] = [];
+  const capturedTargets: { agentId: string; sessionKey: string; target: SessionEventTarget }[] = [];
   const wakes: unknown[] = [];
+  const knownTargets = new WeakSet<object>();
+
+  const system: Record<string, unknown> = {
+    enqueueSystemEvent: (text: string, o: { sessionKey: string; agentId?: string; contextKey?: string }) => {
+      const rec = { text, sessionKey: o.sessionKey, agentId: o.agentId, contextKey: o.contextKey };
+      passiveEvents.push(rec);
+      events.push(rec);
+      return true;
+    },
+  };
+  if (mode === "modern") {
+    system.captureSessionEventTarget = async (agentId: string, sessionKey: string): Promise<SessionEventTarget> => {
+      const target = Object.freeze({});
+      knownTargets.add(target);
+      capturedTargets.push({ agentId, sessionKey, target });
+      return target;
+    };
+    system.enqueueSessionEvent = (
+      text: string,
+      o: {
+        agentId: string;
+        sessionKey: string;
+        contextKey?: string;
+        expectedTarget?: SessionEventTarget;
+        createIfMissing?: boolean;
+        groupChannel?: string;
+        groupSpace?: string;
+      },
+    ): SessionEventReceipt => {
+      if (o.expectedTarget && !knownTargets.has(o.expectedTarget)) {
+        throw new Error("Session event target was not captured by this runtime");
+      }
+      sessionEvents.push({ text, ...o });
+      events.push({ text, sessionKey: o.sessionKey, agentId: o.agentId, contextKey: o.contextKey });
+      wakes.push(o);
+      return {
+        id: `evt-${sessionEvents.length}`,
+        cancel: () => false,
+        accepted: Promise.resolve({ ok: true as const }),
+        settled: Promise.resolve({ status: "completed" as const, delivered: true, executionStarted: true }),
+      };
+    };
+  } else {
+    system.requestHeartbeatNow = (o: unknown) => void wakes.push(o);
+  }
+
   return {
     events,
+    passiveEvents,
+    sessionEvents,
+    capturedTargets,
     wakes,
     api: {
       id: "otacon-voice",
@@ -237,10 +303,7 @@ export function fakeApi() {
       logger,
       runtime: {
         agent: { defaults: { provider: "openai", model: "test-model" } },
-        system: {
-          enqueueSystemEvent: (text: string, o: { sessionKey: string }) => (events.push({ text, sessionKey: o.sessionKey }), true),
-          requestHeartbeatNow: (o: unknown) => void wakes.push(o),
-        },
+        system,
       },
       registerTool() {},
       registerGatewayMethod() {},

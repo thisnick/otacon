@@ -22,7 +22,7 @@ type ServiceRegistration = {
 const jsonResult = (payload: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(payload) }], details: payload });
 
 function makeHarness(pluginConfig: Record<string, unknown>, opts: { lifecycle?: PluginApi["lifecycle"] } = {}) {
-  const { api, events, wakes } = fakeApi();
+  const { api, events, passiveEvents, sessionEvents, capturedTargets, wakes } = fakeApi();
   api.pluginConfig = pluginConfig;
   if (opts.lifecycle) api.lifecycle = opts.lifecycle;
   const tools: ToolRegistration[] = [];
@@ -66,7 +66,7 @@ function makeHarness(pluginConfig: Record<string, unknown>, opts: { lifecycle?: 
     throw new Error(`tool ${name} not registered`);
   };
 
-  return { api, tools, services, link, sessions, events, wakes, tool };
+  return { api, tools, services, link, sessions, events, passiveEvents, sessionEvents, capturedTargets, wakes, tool };
 }
 
 const fullConfig = {
@@ -115,18 +115,38 @@ test("tools on a duplicate registration (prepared registry without service.start
 
   await primary.services[0].start({ config: {}, stateDir: "/tmp/unused", logger });
   try {
-    // Call placed through the duplicate registration starts on primary's live runtime.
+    // Call placed through the duplicate registration starts on primary's live runtime
+    // and captures the originating session target inside the initiating turnScope.
+    let captureSawTurnScope = false;
+    const origCapture = primary.api.runtime.system.captureSessionEventTarget!;
+    primary.api.runtime.system.captureSessionEventTarget = async (agentId: string, sessionKey: string) => {
+      if (turnScope.getStore()?.foreign) captureSawTurnScope = true;
+      return origCapture(agentId, sessionKey);
+    };
     const placed = await turnScope.run({ foreign: true }, () =>
-      prepared.tool("otacon_call", { agentId: "main", sessionKey: "agent:main:chat-1" }).execute("tc1", {
-        action: "call",
-        to: "+15555550100",
-        name: "KSC Education",
-        brief: "Ask when 2027 camp registration opens",
-      }),
+      prepared
+        .tool("otacon_call", {
+          agentId: "main",
+          sessionKey: "agent:main:chat-1",
+          groupChannel: "#ops",
+          groupSpace: "ws-1",
+        })
+        .execute("tc1", {
+          action: "call",
+          to: "+15555550100",
+          name: "KSC Education",
+          brief: "Ask when 2027 camp registration opens",
+        }),
     );
     const placedDetails = placed.details as any;
     assert.equal(placedDetails.status, "calling");
     assert.match(placedDetails.callId, /^oc_/);
+    assert.equal(captureSawTurnScope, true, "captureSessionEventTarget runs in the initiating turn's async scope");
+    assert.equal(primary.capturedTargets.length, 1);
+    assert.deepEqual(
+      { agentId: primary.capturedTargets[0].agentId, sessionKey: primary.capturedTargets[0].sessionKey },
+      { agentId: "main", sessionKey: "agent:main:chat-1" },
+    );
 
     await settle();
     primary.link.call("call.state", { id: "o1", number: "+15555550100", state: "active" });
@@ -141,10 +161,10 @@ test("tools on a duplicate registration (prepared registry without service.start
       .execute("tc3", { action: "send_dtmf", digits: "2" });
     assert.equal((dtmf.details as any).pressed, "2");
 
-    // Ending via the duplicate registration runs finish() inside primary's background context (outside turnScope).
+    // Ending via the duplicate registration runs finish() and report delivery inside primary's background context (outside turnScope).
     let finishSawForeignScope = false;
-    const origEnqueue = primary.api.runtime.system.enqueueSystemEvent;
-    primary.api.runtime.system.enqueueSystemEvent = (text: string, o: { sessionKey: string }) => {
+    const origEnqueue = primary.api.runtime.system.enqueueSessionEvent!;
+    primary.api.runtime.system.enqueueSessionEvent = (text: string, o: any) => {
       if (turnScope.getStore()?.foreign) finishSawForeignScope = true;
       return origEnqueue(text, o);
     };
@@ -155,8 +175,13 @@ test("tools on a duplicate registration (prepared registry without service.start
     await settle();
     primary.sessions[0].transcript("user", "Goodbye");
     await settle();
-    assert.equal(finishSawForeignScope, false, "endCall runs finish() in primary's background context");
-    assert.equal(primary.events.length, 1);
+    assert.equal(finishSawForeignScope, false, "endCall runs finish() and report delivery in primary's background context");
+    assert.equal(primary.sessionEvents.length, 1);
+    assert.equal(primary.passiveEvents.length, 0, "waking reports use enqueueSessionEvent without duplicating enqueueSystemEvent");
+    assert.equal(primary.sessionEvents[0].expectedTarget, primary.capturedTargets[0].target);
+    assert.equal(primary.sessionEvents[0].groupChannel, "#ops");
+    assert.equal(primary.sessionEvents[0].groupSpace, "ws-1");
+    assert.equal(primary.sessionEvents[0].createIfMissing, undefined);
 
     // otacon_call_log on the duplicate registration reads the finished call from primary's runtime.
     const log = await prepared.tool("otacon_call_log").execute("tc5", { callId: placedDetails.callId });
