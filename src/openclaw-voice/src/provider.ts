@@ -10,18 +10,12 @@ type BridgeRequest = Record<string, unknown> & { audioFormat?: RealtimeVoiceAudi
  * `provider`, with each createBridge request's audio format copied into a
  * plain object (encoding, sample rate, channels).
  *
- * Since OpenClaw 2026.11.1, createRealtimeVoiceBridgeSession hands the
- * provider a lifecycle-owned view of its request when it runs inside a
- * managed plugin instance, as calls do (runtime.ts runs them in the plugin's
- * background context). The view is a Proxy, nested objects included.
- * GPT-Live's gateway-relay transport puts audioFormat in a media Worker's
- * workerData, and structured cloning refuses a Proxy ("DataCloneError:
- * #<Object> could not be cloned"), so the call failed before the model
- * connected. Realtime models only read the format's fields, which a view
- * allows.
- *
- * The rest of the request (config, callbacks, tools, consult) is passed on
- * as the SDK made it, so the SDK keeps ownership of it.
+ * OpenClaw 2026.11.1 wrapped the entire createBridge request (including
+ * audioFormat) in a lifecycle-owned Proxy inside managed plugin instances,
+ * which caused GPT-Live's media Worker (`workerData`) to fail with
+ * DataCloneError. OpenClaw 2026.12 narrowed wrapping to the callbacks object,
+ * and copying the three scalar fields here stays a cheap safeguard while
+ * leaving config, callbacks, tools, and consult untouched for SDK ownership.
  */
 export function withCloneableAudioFormat(provider: Provider): Provider {
   const createBridge = provider.createBridge;

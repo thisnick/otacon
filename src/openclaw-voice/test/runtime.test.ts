@@ -297,7 +297,7 @@ test("recent context: a call starts with how earlier calls with the number went,
     };
     await s.rt.start();
     s.link.call("call.incoming", { id: "i1", number: ALLOWED, direction: "incoming", state: "incoming" });
-    await settle();
+    for (let i = 0; i < 50 && !s.sessions[0]; i++) await settle(); // reading the transcripts dir takes a few turns
     // One read serves the recap (3 messages) and the first consult (8 by default).
     assert.deepEqual(reads, [{ agentId: "main", sessionKey: chat, limit: 8 }]);
     const first = s.sessions[0].params.instructions as string;

@@ -1,16 +1,17 @@
 // A call's realtime session on the real OpenClaw plugin SDK, started the way
 // runtime.ts starts it: in a managed plugin instance's background context.
 //
-// Since OpenClaw 2026.11.1 the SDK hands the provider a lifecycle-owned view
-// of the bridge request (a Proxy) in that context, and GPT-Live's
-// gateway-relay transport puts the request's audioFormat in a Worker's
-// workerData, which can't clone a Proxy. Fakes can't show that, so this
-// needs an OpenClaw install: OPENCLAW_TEST_SDK_ROOT=<.../node_modules/openclaw>,
-// or one under this package's node_modules. Skipped without one.
+// In OpenClaw 2026.11.1 the SDK wrapped the entire bridge request (including
+// audioFormat) in a lifecycle-owned Proxy, which caused GPT-Live's Worker to
+// fail with DataCloneError; in 2026.12.18 the SDK narrowed wrapping to the
+// bridge callbacks (`onAudio`, `onToolCall`, etc.). These tests run against a
+// real OpenClaw install (`OPENCLAW_TEST_SDK_ROOT=<.../node_modules/openclaw>`,
+// or one under this package's node_modules) and are skipped without one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
@@ -24,7 +25,8 @@ const skip = existsSync(join(sdkRoot, "package.json")) ? false : "no OpenClaw SD
 
 const PCM = { encoding: "pcm16", sampleRateHz: 24000, channels: 1 };
 
-const realtimeVoice = () => import(pathToFileURL(join(sdkRoot, "dist/plugin-sdk/realtime-voice.js")).href);
+const sdkImport = (subpath: string) => import(pathToFileURL(join(sdkRoot, "dist/plugin-sdk", `${subpath}.js`)).href);
+const realtimeVoice = () => sdkImport("realtime-voice");
 
 /** What GPT-Live's media socket does with the audio format: new Worker(url, { workerData: { ..., audioFormat } }). */
 function mediaWorker(audioFormat: unknown) {
@@ -41,7 +43,7 @@ async function managedPluginInstance(id: string): Promise<any> {
   const names = (await readdir(dist)).filter((f) => f.endsWith(".mjs"));
   for (const f of [...names.filter((n) => n.startsWith("plugin-setup-module")), ...names]) {
     const text = await readFile(join(dist, f), "utf8");
-    if (!text.includes("//#region src/plugins/plugin-instance.ts")) continue;
+    if (!text.includes("//!src/plugins/plugin-instance.ts") && !text.includes("//#region src/plugins/plugin-instance.ts")) continue;
     const exported = /\bPluginInstance as ([\w$]+)/.exec(text)?.[1];
     assert.ok(exported, `${f} bundles PluginInstance but doesn't export it`);
     const PluginInstance = (await import(pathToFileURL(join(dist, f)).href))[exported];
@@ -98,7 +100,7 @@ async function startCall(voice: any, live: boolean) {
   sdk.createSession = voice.createRealtimeVoiceBridgeSession;
   sdk.consultTool = voice.REALTIME_VOICE_AGENT_CONSULT_TOOL;
   sdk.consultToolName = voice.REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME;
-  sdk.resolveProvider = (() => ({
+  sdk.resolveProvider = (async () => ({
     provider,
     providerConfig: {},
     capabilities: live ? { handlesAgentConsult: true, supportsToolCalls: false } : { supportsToolCalls: true },
@@ -139,7 +141,7 @@ async function startCall(voice: any, live: boolean) {
   return { m, link, api, seen, consults, reports };
 }
 
-test("the SDK hands a provider in a managed plugin instance an owned view that a Worker can't take", { skip }, async () => {
+test("the SDK wraps bridge callbacks in a managed plugin instance while keeping audioFormat cloneable for a Worker", { skip }, async () => {
   const voice = await realtimeVoice();
   const instance = await managedPluginInstance("otacon-voice");
   let request: any;
@@ -151,18 +153,21 @@ test("the SDK hands a provider in a managed plugin instance an owned view that a
     },
   };
   const params = { provider, providerConfig: {}, capabilities: {}, cfg: {}, agentId: "main", audioFormat: voice.REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ, instructions: "", tools: [], audioSink: { sendAudio() {} } };
-  // Outside a plugin instance: the SDK's plain request.
+  // Outside a plugin instance: plain callbacks and cloneable audioFormat.
   voice.createRealtimeVoiceBridgeSession(params);
+  assert.ok(!types.isProxy(request.onAudio));
   assert.ok(!types.isProxy(request.audioFormat));
   await mediaWorker(request.audioFormat).terminate();
-  // Inside one: an owned view, a Proxy down to the audio format, which is what call.ts has to pass on.
+  // Inside a managed plugin instance: callbacks are wrapped in lifecycle-owned Proxies,
+  // while 2026.12+ leaves audioFormat cloneable for media Workers.
   await instance.lifecycle.runInBackgroundContext(() => voice.createRealtimeVoiceBridgeSession(params));
-  assert.ok(types.isProxy(request), "the SDK wraps the request for the plugin instance");
-  assert.ok(types.isProxy(request.audioFormat));
-  assert.throws(() => mediaWorker(request.audioFormat), { name: "DataCloneError" });
+  assert.ok(types.isProxy(request.onAudio), "the SDK wraps bridge callbacks for the plugin instance");
+  assert.ok(types.isProxy(request.onToolCall), "the SDK wraps tool-call callbacks for the plugin instance");
+  assert.ok(!types.isProxy(request.audioFormat));
+  await mediaWorker(request.audioFormat).terminate();
 });
 
-test("a call on the real SDK: GPT-Live's Worker takes the audio format; config, callbacks, tools and consults stay the SDK's", { skip }, async () => {
+test("a call on the real SDK: GPT-Live's Worker takes the audio format; callbacks, tools and consults stay the SDK's", { skip }, async () => {
   const voice = await realtimeVoice();
 
   // GPT-Live: the audio format reaches the media Worker; the model gets no tools.
@@ -172,7 +177,7 @@ test("a call on the real SDK: GPT-Live's Worker takes the audio format; config, 
   assert.deepEqual(live.seen.request.audioFormat, PCM);
   assert.ok(!types.isProxy(live.seen.request.audioFormat));
   assert.equal(live.seen.request.tools.length, 0);
-  assert.ok(types.isProxy(live.seen.request.cfg), "the config is still the SDK's owned view, not a copy");
+  assert.ok(types.isProxy(live.seen.request.onAudio), "bridge callbacks remain the SDK's lifecycle-owned Proxies");
   assert.deepEqual(JSON.parse(JSON.stringify(live.seen.request.cfg)), live.api.config);
   // The SDK's own callbacks: model audio reaches the phone through its gate.
   live.seen.request.onAudio(Buffer.alloc(960, 0x40));
@@ -190,4 +195,62 @@ test("a call on the real SDK: GPT-Live's Worker takes the audio format; config, 
   assert.deepEqual(rt.seen.results.at(-1), { callId: "t1", result: { text: "Nick prefers 7:30." } });
   await rt.m.finish("ended_by_agent");
   assert.equal(rt.seen.closed, 1);
+});
+
+test("every OpenClaw SDK subpath and symbol used by otacon-voice resolves cleanly with no deprecation warnings", { skip }, async () => {
+  const warnings: string[] = [];
+  const onWarning = (w: Error & { code?: string }) => {
+    if (w.code === "DEP_PLUGIN_SDK") warnings.push(w.message);
+  };
+  process.on("warning", onWarning);
+  const dir = mkdtempSync(join(tmpdir(), "otacon-voice-sdk-"));
+  try {
+    const [entry, results, voice, voiceProvider, routing, secretRef, sessionStore, fileAccess] = await Promise.all([
+      sdkImport("plugin-entry"),
+      sdkImport("tool-results"),
+      sdkImport("realtime-voice"),
+      sdkImport("realtime-voice-provider"),
+      sdkImport("routing"),
+      sdkImport("secret-ref-runtime"),
+      sdkImport("session-store-runtime"),
+      sdkImport("file-access-runtime"),
+    ]);
+
+    assert.equal(typeof entry.definePluginEntry, "function");
+    assert.equal(typeof results.jsonResult, "function");
+    assert.equal(typeof voice.consultRealtimeVoiceAgent, "function");
+    assert.equal(typeof voice.createRealtimeVoiceBridgeSession, "function");
+    assert.equal(typeof voice.resolveConfiguredRealtimeVoiceProviderAsync, "function");
+    assert.equal(typeof voice.resolveRealtimeVoiceAgentConsultToolsAllow, "function");
+    assert.ok(voice.REALTIME_VOICE_AGENT_CONSULT_TOOL);
+    assert.equal(typeof voice.REALTIME_VOICE_AGENT_CONSULT_TOOL_NAME, "string");
+    assert.deepEqual(voice.REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ, PCM);
+    assert.equal(typeof voiceProvider.createStreamingPcmResampler, "function");
+    assert.equal(typeof routing.normalizeAgentId, "function");
+    assert.equal(typeof routing.parseAgentSessionKey, "function");
+    assert.equal(typeof secretRef.resolveSecretRefValues, "function");
+    assert.equal(typeof sessionStore.canonicalizeMainSessionAlias, "function");
+    assert.equal(typeof sessionStore.readRecentUserAssistantTextForSession, "function");
+    assert.equal(typeof fileAccess.root, "function");
+
+    // Exercise the pure/fs helpers to verify their runtime contracts and deprecation silence.
+    const resampler = voiceProvider.createStreamingPcmResampler(16000, 24000);
+    assert.ok(Buffer.isBuffer(resampler.process(Buffer.alloc(640))));
+    assert.equal(routing.normalizeAgentId("Main"), "main");
+    assert.deepEqual(routing.parseAgentSessionKey("agent:main:voice:15551234567"), {
+      agentId: "main",
+      rest: "voice:15551234567",
+    });
+    assert.equal(
+      sessionStore.canonicalizeMainSessionAlias({ cfg: {}, agentId: "main", sessionKey: "agent:main:main" }),
+      "agent:main:main",
+    );
+    writeFileSync(join(dir, "SOUL.md"), "Be brief.");
+    const workspace = await fileAccess.root(dir);
+    assert.equal(await workspace.readText("SOUL.md"), "Be brief.");
+    assert.deepEqual(warnings, [], `unexpected SDK deprecation warnings: ${warnings.join("; ")}`);
+  } finally {
+    process.off("warning", onWarning);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

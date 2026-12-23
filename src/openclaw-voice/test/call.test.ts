@@ -19,13 +19,13 @@ function setup(
   const { sdk, sessions, consults } = fakeSdk();
   if (o.live) {
     // GPT-Live: the model delegates to the agent and can't call tools.
-    sdk.resolveProvider = () => ({ provider: { id: "openai" }, providerConfig: {}, capabilities: { handlesAgentConsult: true, supportsToolCalls: false } }) as any;
+    sdk.resolveProvider = (async () => ({ provider: { id: "openai" }, providerConfig: {}, capabilities: { handlesAgentConsult: true, supportsToolCalls: false } })) as any;
     sdk.consultToolsAllow = () => ["read", "memory_search"];
   }
   if (o.gemini) {
     // Gemini Live: a turn-taking model that calls tools, with no raw provider events.
-    sdk.resolveProvider = () =>
-      ({ provider: { id: "google" }, providerConfig: {}, capabilities: { supportsBargeIn: true, handlesInputAudioBargeIn: true, supportsToolCalls: true } }) as any;
+    sdk.resolveProvider = (async () =>
+      ({ provider: { id: "google" }, providerConfig: {}, capabilities: { supportsBargeIn: true, handlesInputAudioBargeIn: true, supportsToolCalls: true } })) as any;
     const createSession = sdk.createSession;
     sdk.createSession = (params) => {
       const session = createSession(params) as FakeSession;

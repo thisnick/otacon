@@ -7,7 +7,7 @@ import { AsyncResource } from "node:async_hooks";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import type { PluginApi, SessionEventTarget } from "openclaw/plugin-sdk/plugin-entry";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { CallMission, type CallContext, type MenuDeps, type MissionReport, type Party, type RealtimeSdk, type SpeechDetectorLike } from "./call.js";
 import { isE164, type Contact, type LineConfig, type OtaconVoiceConfig } from "./config.js";
 import type { LineLink } from "./line.js";
@@ -38,6 +38,10 @@ export interface StartCall {
   groupSpace?: string;
 }
 
+type SessionEventTarget = Awaited<
+  ReturnType<NonNullable<OpenClawPluginApi["runtime"]["system"]["captureSessionEventTarget"]>>
+>;
+
 /** Captured routing state for delivering a call's final report back to its session. */
 interface ReportDelivery {
   target?: Promise<SessionEventTarget | undefined>;
@@ -67,7 +71,7 @@ export class OtaconVoiceRuntime {
   private reportDeliveries = new Map<string, ReportDelivery>();
 
   constructor(
-    private api: PluginApi,
+    private api: OpenClawPluginApi,
     private config: OtaconVoiceConfig,
     private sdk: RealtimeSdk,
     /** Tests pass links by line id; transcriptsDir is where finished calls are saved */

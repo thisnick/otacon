@@ -162,7 +162,7 @@ export const fakeAgentContext = {
   }),
 };
 
-/** The SDK's routing helpers, as they behave (checked against 2026.10.3). */
+/** The SDK's routing helpers, as they behave (checked against 2026.12.18). */
 export const fakeSessionKeys: SessionKeySdk = {
   normalizeAgentId: (id) => id.trim().toLowerCase(),
   parseAgentSessionKey: (key) => {
@@ -180,7 +180,7 @@ export function fakeSdk() {
     consultTool: { type: "function", name: "openclaw_agent_consult", description: "", parameters: { type: "object", properties: {} } },
     consultToolName: "openclaw_agent_consult",
     audioFormat: { encoding: "pcm16", sampleRateHz: 24000, channels: 1 },
-    resolveProvider: () => ({ provider: { id: "fake" }, providerConfig: {} }),
+    resolveProvider: async () => ({ provider: { id: "fake" }, providerConfig: {} }),
     createSession: (params) => {
       const s = new FakeSession(params);
       sessions.push(s);
@@ -195,7 +195,7 @@ export function fakeSdk() {
     sessionKeys: fakeSessionKeys,
     // SecretRefs { source: "store", id } resolve from fakeSecrets.
     resolveSecretRefs: async (refs: unknown[]) => new Map(refs.map((r: any, i) => [String(i), fakeSecrets[r?.id]])),
-    agentContext: fakeAgentContext,
+    workspaceRoot: fakeAgentContext.workspaceRoot,
   };
   return { sdk, sessions, consults };
 }
@@ -302,7 +302,11 @@ export function fakeApi(opts: { mode?: "modern" | "legacy" } = {}) {
       pluginConfig: {},
       logger,
       runtime: {
-        agent: { defaults: { provider: "openai", model: "test-model" } },
+        agent: {
+          defaults: { provider: "openai", model: "test-model" },
+          resolveAgentIdentity: fakeAgentContext.resolveAgentIdentity,
+          resolveAgentWorkspaceDir: fakeAgentContext.resolveAgentWorkspaceDir,
+        },
         system,
       },
       registerTool() {},

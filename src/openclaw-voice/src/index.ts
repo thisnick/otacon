@@ -1,4 +1,4 @@
-import { definePluginEntry, type PluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { jsonResult } from "openclaw/plugin-sdk/tool-results";
 import { parseConfig } from "./config.js";
 import { realtimeSdk } from "./realtime.js";
@@ -15,7 +15,7 @@ export default definePluginEntry({
       return value;
     },
   },
-  register(api: PluginApi) {
+  register(api: OpenClawPluginApi) {
     registerOtaconVoice(api, { jsonResult, sdk: realtimeSdk });
   },
 });

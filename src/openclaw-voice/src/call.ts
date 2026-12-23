@@ -10,7 +10,7 @@
 // limit.
 
 import { randomUUID } from "node:crypto";
-import type { PluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type {
   BridgeSession,
   RealtimeToolSpec,
@@ -19,7 +19,7 @@ import type {
   ToolCallEvent,
   consultRealtimeVoiceAgent,
   createRealtimeVoiceBridgeSession,
-  resolveConfiguredRealtimeVoiceProvider,
+  resolveConfiguredRealtimeVoiceProviderAsync,
 } from "openclaw/plugin-sdk/realtime-voice";
 import type { Contact, OtaconVoiceConfig } from "./config.js";
 import { buildAgentContext, type AgentContextSdk } from "./context.js";
@@ -36,14 +36,15 @@ export interface RealtimeSdk {
   consultTool: RealtimeToolSpec;
   consultToolName: string;
   audioFormat: RealtimeVoiceAudioFormat;
-  resolveProvider: typeof resolveConfiguredRealtimeVoiceProvider;
+  resolveProvider: typeof resolveConfiguredRealtimeVoiceProviderAsync;
   createSession: typeof createRealtimeVoiceBridgeSession;
   consult: typeof consultRealtimeVoiceAgent;
   consultToolsAllow(policy: string): string[] | undefined;
   resampler(inRate: number, outRate: number): { process(chunk: Buffer): Buffer };
   sessionKeys: SessionKeySdk;
   resolveSecretRefs(refs: unknown[], options: { config: unknown }): Promise<Map<string, unknown>>;
-  agentContext: AgentContextSdk;
+  /** Confined workspace reader (file-access-runtime's root). */
+  workspaceRoot: AgentContextSdk["workspaceRoot"];
   /** A session's latest user and assistant messages, oldest first (recent.ts) */
   recentSessionText?(p: { agentId: string; sessionKey: string; limit: number }): Promise<SessionText[]>;
 }
@@ -162,7 +163,7 @@ export interface CallContext {
 }
 
 export interface MissionOptions {
-  api: PluginApi;
+  api: OpenClawPluginApi;
   config: OtaconVoiceConfig;
   link: LineLink;
   /** The line the call is on */
@@ -586,7 +587,7 @@ export class CallMission {
 
   private async startModel() {
     const { api, config } = this.o;
-    const resolved: ResolvedProvider = this.o.sdk.resolveProvider({
+    const resolved: ResolvedProvider = await this.o.sdk.resolveProvider({
       configuredProviderId: config.realtime.provider,
       providerConfigs: config.realtime.providers,
       cfg: api.config,
@@ -597,12 +598,19 @@ export class CallMission {
     const caps = (resolved.capabilities ?? {}) as { handlesAgentConsult?: boolean; supportsToolCalls?: boolean };
     this.live = caps.handlesAgentConsult === true && caps.supportsToolCalls !== true;
     const [agentContext, context] = await Promise.all([
-      buildAgentContext(this.o.sdk.agentContext, {
-        config: config.realtime.agentContext,
-        cfg: api.config,
-        agentId: this.o.agentId,
-        consultToolName: this.o.sdk.consultToolName,
-      }).catch((err) => {
+      buildAgentContext(
+        {
+          resolveAgentIdentity: (cfg, agentId) => api.runtime.agent.resolveAgentIdentity(cfg, agentId),
+          resolveAgentWorkspaceDir: (cfg, agentId) => api.runtime.agent.resolveAgentWorkspaceDir(cfg, agentId),
+          workspaceRoot: this.o.sdk.workspaceRoot,
+        },
+        {
+          config: config.realtime.agentContext,
+          cfg: api.config,
+          agentId: this.o.agentId,
+          consultToolName: this.o.sdk.consultToolName,
+        },
+      ).catch((err) => {
         this.debug(`agent context unavailable: ${err instanceof Error ? err.message : String(err)}`);
         return undefined;
       }),
