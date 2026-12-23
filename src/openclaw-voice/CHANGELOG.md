@@ -1,5 +1,15 @@
 # @otacon-fleet/openclaw-otacon-voice
 
+## 3.5.0
+
+### Minor Changes
+
+- 4dbff9d: otacon-voice: target the OpenClaw 2026.12.18 plugin SDK. Raises `peerDependencies.openclaw`, `openclaw.compat.pluginApi`, and `openclaw.build.openclawVersion` from `2026.10.3` to `2026.12.18`, migrates `resolveConfiguredRealtimeVoiceProvider` to `resolveConfiguredRealtimeVoiceProviderAsync` (before its post-2026-12-31 removal), replaces the deprecated broad-barrel imports `openclaw/plugin-sdk/agent-runtime` and `openclaw/plugin-sdk/security-runtime` with `api.runtime.agent` and `openclaw/plugin-sdk/file-access-runtime`, aligns `sdk.d.ts` with OpenClaw 2026.12.18's official type names, and updates the real-SDK regression tests and CI to run against `openclaw@2026.12.18`.
+
+### Patch Changes
+
+- e222d5c: otacon-voice: report finished calls with OpenClaw's `captureSessionEventTarget` and `enqueueSessionEvent` API instead of the removed `requestHeartbeatNow`. OpenClaw 2026.12 removed `api.runtime.system.requestHeartbeatNow`, causing every waking call-end report to throw `TypeError: this.api.runtime.system.requestHeartbeatNow is not a function` and leaving reports queued passively until the user messaged again. The plugin now captures the originating session target before starting async call work (preserving its generation, channel route, and group context) and submits an admitted session event when the call ends, keeping passive `enqueueSystemEvent` for the owner's own incoming calls and `requestHeartbeatNow` fallback for older hosts.
+
 ## 3.4.5
 
 ### Patch Changes
