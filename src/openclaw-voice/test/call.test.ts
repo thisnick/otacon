@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { CallMission, type MissionReport } from "../src/call.js";
 import type { Contact } from "../src/config.js";
-import { config, fakeWorkspace, FakeDecisions, FakeDetector, FakeLink, type FakeSession, FakeTranscriber, fakeApi, fakeSdk, frame, settle } from "./fakes.js";
+import { config, fakeWorkspace, FakeDecisions, FakeDetector, FakeLink, type FakeSession, FakeTranscriber, fakeApi, fakeSdk, frame, logs, settle } from "./fakes.js";
 
 const BIZ = "+15555550100";
 const NICK: Contact = { id: "nick", name: "Nick", number: "+15555550101" };
@@ -69,7 +69,7 @@ function setup(
     holdLimitSeconds: o.holdLimitSeconds,
     onEnd: (r) => reports.push(r),
   });
-  return { m, link, sessions, consults, detector, reports, decisions, transcriber };
+  return { m, link, sessions, consults, detector, reports, decisions, transcriber, sdk, api };
 }
 
 /** Start an outbound call and have it answered. */
@@ -198,6 +198,88 @@ test("consult uses the configured thinking level and fast mode", async () => {
   await s.tool("openclaw_agent_consult", { question: "What time works?" });
   assert.equal(consults[0].thinkLevel, "low");
   assert.equal(consults[0].fastMode, true);
+});
+
+test("consult uses agent-turn and leaves model selection to the agent unless responseModel is set", async () => {
+  const def = await connected();
+  let resolveThinkingCalls = 0;
+  def.api.runtime.agent.resolveThinkingDefault = () => {
+    resolveThinkingCalls++;
+    return "medium";
+  };
+  await def.s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(def.consults[0].runner, "agent-turn");
+  assert.equal(def.consults[0].provider, undefined, "does not fall back to deprecated agentRuntime.defaults.provider");
+  assert.equal(def.consults[0].model, undefined, "does not fall back to deprecated agentRuntime.defaults.model");
+  assert.equal(def.consults[0].thinkLevel, undefined, "lets agent-turn resolve the configured thinking default");
+  assert.equal(resolveThinkingCalls, 0);
+  await def.m.finish("completed");
+
+  const noDefaults = await connected();
+  delete noDefaults.api.runtime.agent.defaults;
+  await noDefaults.s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(noDefaults.consults[0].runner, "agent-turn");
+  assert.equal(noDefaults.consults[0].provider, undefined);
+  assert.equal(noDefaults.consults[0].model, undefined);
+  await noDefaults.m.finish("completed");
+
+  const explicit = await connected({ cfg: { responseModel: "anthropic/claude-sonnet-5-6" } });
+  await explicit.s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(explicit.consults[0].runner, "agent-turn");
+  assert.equal(explicit.consults[0].provider, "anthropic");
+  assert.equal(explicit.consults[0].model, "claude-sonnet-5-6");
+  await explicit.m.finish("completed");
+
+  const nested = await connected({ cfg: { responseModel: "openrouter/anthropic/claude-sonnet-5-6" } });
+  await nested.s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(nested.consults[0].provider, "openrouter");
+  assert.equal(nested.consults[0].model, "anthropic/claude-sonnet-5-6");
+  await nested.m.finish("completed");
+
+  const alias = await connected({ cfg: { responseModel: "sonnet" } });
+  await alias.s.tool("openclaw_agent_consult", { question: "What time works?" });
+  assert.equal(alias.consults[0].provider, undefined, "bare model/alias is resolved by agent-turn without agentRuntime.defaults");
+  assert.equal(alias.consults[0].model, "sonnet");
+  await alias.m.finish("completed");
+});
+
+test("consult failure logs a note and returns a clean speakable failure without leaking the raw error", async () => {
+  logs.length = 0;
+  const { s, m, sdk } = await connected({ gemini: true });
+  sdk.consult = async () => {
+    throw new Error("SessionTranscriptColdError: Transcript is in cold storage.");
+  };
+  await s.tool("openclaw_agent_consult", { question: "Check my calendar" });
+  const [working, failed] = s.toolResults.slice(-2);
+  assert.equal(working.options?.willContinue, true);
+  assert.equal(working.result.status, "working");
+  assert.equal(failed.options, undefined);
+  assert.equal(failed.result.status, "failed");
+  assert.match(failed.result.error, /no answer is coming/i);
+  assert.match(failed.result.error, /Tell them briefly/i);
+  assert.doesNotMatch(JSON.stringify(failed.result), /SessionTranscriptColdError|cold storage/);
+  assert.ok(m.report().log.some((e) => e.text === "the agent couldn't answer"));
+  assert.ok(!m.report().log.some((e) => /SessionTranscriptColdError/.test(e.text)));
+  assert.ok(logs.some((l) => /tool openclaw_agent_consult failed: .*SessionTranscriptColdError/.test(l)));
+  await m.finish("completed");
+
+  // GPT-Live: failed consult still exposes a speakable error and triggers afterSpokenAnswer.
+  const live = await connected({ live: true });
+  live.sdk.consult = async () => {
+    throw new Error("SessionTranscriptColdError: Transcript is in cold storage.");
+  };
+  assert.equal(((await live.m.lineAction("end_call", { outcome: "done", summary: "Wrapping up" })) as any).status, "ending");
+  const liveRes = await live.s.tool("openclaw_agent_consult", { question: "Say goodbye" });
+  assert.equal(liveRes.result.status, "failed");
+  assert.match(liveRes.result.error, /no answer is coming/i);
+  assert.doesNotMatch(liveRes.result.error, /SessionTranscriptColdError/);
+  mock.timers.tick(100);
+  for (let i = 0; i < 25; i++) live.s.params.audioSink.sendAudio(modelAudio(true));
+  mock.timers.tick(1600);
+  await settle();
+  mock.timers.tick(10_000);
+  await settle();
+  assert.deepEqual(live.link.cmds.at(-1), { type: "hangup", fields: { call: "c1" } });
 });
 
 test("hand-off: hold, call the person, announce, merge after the announcement, leave", async () => {

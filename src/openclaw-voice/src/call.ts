@@ -93,6 +93,8 @@ const CONSULT_SYSTEM_PROMPT = [
   "Use your normal tools if needed, but prefer one or two quick lookups over exhaustive investigation.",
   "Do not print secret values.",
 ].join(" ");
+const CONSULT_FAILED_MESSAGE =
+  "The lookup failed and no answer is coming. Tell them briefly that you couldn't check that right now and offer to try again or help with something else.";
 
 /** The tool a GPT-Live call's consult uses to act on that call. */
 export const LINE_TOOL_NAME = "otacon_line";
@@ -926,9 +928,13 @@ export class CallMission {
     } catch (err) {
       const msg = err instanceof LineError ? err.message : String(err);
       this.debug(`tool ${ev.name} failed: ${msg}`);
-      const sent = reply({ error: msg });
-      if (this.live && ev.name === this.o.sdk.consultToolName) this.afterSpokenAnswer();
-      return sent;
+      if (ev.name === this.o.sdk.consultToolName) {
+        this.note("the agent couldn't answer");
+        const sent = reply({ status: "failed", error: CONSULT_FAILED_MESSAGE });
+        if (this.live) this.afterSpokenAnswer();
+        return sent;
+      }
+      return reply({ error: msg });
     }
   }
 
@@ -1008,10 +1014,10 @@ export class CallMission {
   private async consult(args: any): Promise<unknown> {
     const { api, config } = this.o;
     const agentRuntime = api.runtime.agent;
-    const modelRef = config.responseModel ?? `${agentRuntime.defaults.provider}/${agentRuntime.defaults.model}`;
-    const slash = modelRef.indexOf("/");
-    const provider = slash === -1 ? agentRuntime.defaults.provider : modelRef.slice(0, slash);
-    const model = slash === -1 ? modelRef : modelRef.slice(slash + 1);
+    const modelRef = config.responseModel;
+    const slash = modelRef ? modelRef.indexOf("/") : -1;
+    const provider = modelRef && slash > 0 && slash < modelRef.length - 1 ? modelRef.slice(0, slash) : undefined;
+    const model = modelRef ? (provider ? modelRef.slice(slash + 1) : modelRef) : undefined;
     // The call's own context can outlive the host work it started in; each
     // consult enters the plugin's background context afresh.
     const run = this.o.runInBackground ?? (<T>(fn: () => T) => fn());
@@ -1035,9 +1041,10 @@ export class CallMission {
       userLabel: "Other party",
       assistantLabel: "Assistant",
       questionSourceLabel: "assistant",
+      runner: "agent-turn",
       provider,
       model,
-      thinkLevel: config.consultThinkingLevel ?? agentRuntime.resolveThinkingDefault?.({ cfg: api.config, provider, model }),
+      thinkLevel: config.consultThinkingLevel,
       fastMode: config.consultFastMode,
       timeoutMs: config.responseTimeoutMs,
       spawnedBy: this.o.requesterSessionKey,
