@@ -44,7 +44,8 @@ declare module "openclaw/plugin-sdk/plugin-entry" {
     serviceHealth?: { reportFailure(err: unknown): void; clearFailure(): void };
   }
   export interface AgentRuntime {
-    defaults: { provider: string; model: string };
+    /** @deprecated Implicit model default; do not use as a fallback. */
+    defaults?: { provider: string; model: string };
     resolveAgentDir?(cfg: unknown, agentId: string): string;
     resolveAgentWorkspaceDir(cfg: unknown, agentId: string): string;
     resolveAgentIdentity(cfg: unknown, agentId: string): unknown;
