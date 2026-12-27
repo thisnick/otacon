@@ -11,6 +11,7 @@ test("defaults", () => {
   assert.equal(config!.defaultLine, "sim");
   assert.equal(config!.inboundPolicy, "disabled");
   assert.equal(config!.toolPolicy, "safe-read-only");
+  assert.equal(config!.responseTimeoutMs, 180_000);
   assert.equal(config!.holdCapSeconds, 300);
   // A realtime model is always pinned (the provider default can't run tools).
   assert.equal(config!.realtime.providers.openai.model, "gpt-realtime-2.1");

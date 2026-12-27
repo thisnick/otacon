@@ -297,7 +297,7 @@ test("recent context: a call starts with how earlier calls with the number went,
     };
     await s.rt.start();
     s.link.call("call.incoming", { id: "i1", number: ALLOWED, direction: "incoming", state: "incoming" });
-    for (let i = 0; i < 50 && !s.sessions[0]; i++) await settle(); // reading the transcripts dir takes a few turns
+    for (let i = 0; i < 100 && !s.sessions[0]; i++) await new Promise((r) => setTimeout(r, 5)); // reading the transcripts dir takes a few ms
     // One read serves the recap (3 messages) and the first consult (8 by default).
     assert.deepEqual(reads, [{ agentId: "main", sessionKey: chat, limit: 8 }]);
     const first = s.sessions[0].params.instructions as string;
@@ -311,7 +311,7 @@ test("recent context: a call starts with how earlier calls with the number went,
 
     // The next call knows how that one ended, read back from its saved report.
     s.link.call("call.incoming", { id: "i2", number: ALLOWED, direction: "incoming", state: "incoming" });
-    for (let i = 0; i < 50 && !s.sessions[1]; i++) await settle(); // reading saved reports takes a few turns
+    for (let i = 0; i < 100 && !s.sessions[1]; i++) await new Promise((r) => setTimeout(r, 5)); // reading saved reports takes a few ms
     assert.match(
       s.sessions[1].params.instructions,
       /Earlier calls with this number, newest first:\n- just now, they called \(\d+ s\); it ended with:\n {4}\+15555550102: Book Friday please\n {4}\+15555550102: Bye!/,

@@ -255,8 +255,10 @@ test("consult failure logs a note and returns a clean speakable failure without 
   assert.equal(working.result.status, "working");
   assert.equal(failed.options, undefined);
   assert.equal(failed.result.status, "failed");
+  assert.equal(failed.result.reason, "error");
   assert.match(failed.result.error, /no answer is coming/i);
   assert.match(failed.result.error, /Tell them briefly/i);
+  assert.match(failed.result.error, /do not guess or invent/i);
   assert.doesNotMatch(JSON.stringify(failed.result), /SessionTranscriptColdError|cold storage/);
   assert.ok(m.report().log.some((e) => e.text === "the agent couldn't answer"));
   assert.ok(!m.report().log.some((e) => /SessionTranscriptColdError/.test(e.text)));
@@ -271,6 +273,7 @@ test("consult failure logs a note and returns a clean speakable failure without 
   assert.equal(((await live.m.lineAction("end_call", { outcome: "done", summary: "Wrapping up" })) as any).status, "ending");
   const liveRes = await live.s.tool("openclaw_agent_consult", { question: "Say goodbye" });
   assert.equal(liveRes.result.status, "failed");
+  assert.equal(liveRes.result.reason, "error");
   assert.match(liveRes.result.error, /no answer is coming/i);
   assert.doesNotMatch(liveRes.result.error, /SessionTranscriptColdError/);
   mock.timers.tick(100);
@@ -280,6 +283,52 @@ test("consult failure logs a note and returns a clean speakable failure without 
   mock.timers.tick(10_000);
   await settle();
   assert.deepEqual(live.link.cmds.at(-1), { type: "hangup", fields: { call: "c1" } });
+});
+
+test("consult timeout reports timeout explicitly without leaking CLI internals", async () => {
+  logs.length = 0;
+  const cli = await connected({ gemini: true });
+  cli.sdk.consult = async () => {
+    const err = new Error("CLI exceeded timeout (180s) and was terminated.");
+    err.name = "FailoverError";
+    throw err;
+  };
+  await cli.s.tool("openclaw_agent_consult", { question: "Apply for a makeup token" });
+  const failed = cli.s.toolResults.at(-1)!;
+  assert.equal(failed.result.status, "failed");
+  assert.equal(failed.result.reason, "timeout");
+  assert.match(failed.result.error, /timed out after 180 seconds/i);
+  assert.match(failed.result.error, /do not guess or invent/i);
+  assert.doesNotMatch(JSON.stringify(failed.result), /FailoverError|CLI/);
+  assert.ok(cli.m.report().log.some((e) => e.text === "the agent timed out after 180s"));
+  assert.ok(logs.some((l) => /tool openclaw_agent_consult failed: .*CLI exceeded timeout/.test(l)));
+  await cli.m.finish("completed");
+
+  const dom = await connected({ cfg: { responseTimeoutMs: 90_000 } });
+  dom.sdk.consult = async () => {
+    throw new DOMException("Realtime voice agent consult timed out", "TimeoutError");
+  };
+  const domRes = await dom.s.tool("openclaw_agent_consult", { question: "Book something" });
+  assert.equal(domRes.result.reason, "timeout");
+  assert.match(domRes.result.error, /timed out after 90 seconds/i);
+  assert.ok(dom.m.report().log.some((e) => e.text === "the agent timed out after 90s"));
+  await dom.m.finish("completed");
+});
+
+test("instructions tell the model not to drop follow-ups at end_call and allow backgrounding long consults", async () => {
+  const { s, consults, m } = await connected();
+  assert.match(s.params.instructions, /end_call only hangs up and logs a summary/);
+  assert.match(s.params.instructions, /Never agree to retry or do something after the call without first triggering or scheduling it through openclaw_agent_consult/);
+  const endCallTool = s.params.tools.find((t: any) => t.name === "end_call");
+  assert.match(endCallTool.description, /does not trigger actions or schedule retries/);
+  await s.tool("openclaw_agent_consult", { question: "Schedule a retry" });
+  assert.equal(consults[0].timeoutMs, 180_000);
+  assert.match(consults[0].extraSystemPrompt, /kick off a background task or cron job/);
+  await m.finish("completed");
+
+  const noConsult = await connected({ cfg: { toolPolicy: "none" } });
+  assert.doesNotMatch(noConsult.s.params.instructions, /end_call only hangs up and logs a summary/);
+  await noConsult.m.finish("completed");
 });
 
 test("hand-off: hold, call the person, announce, merge after the announcement, leave", async () => {
