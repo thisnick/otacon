@@ -91,10 +91,22 @@ const CONSULT_SYSTEM_PROMPT = [
   "You are the configured OpenClaw agent receiving delegated requests from a live phone call your assistant is on.",
   "Answer the assistant's question so it can continue the call: be accurate, brief, and speakable.",
   "Use your normal tools if needed, but prefer one or two quick lookups over exhaustive investigation.",
+  "If the caller asked for a multi-step action or delayed follow-up that could take longer than the live call window (for example browser automation or scheduling a later retry), kick off a background task or cron job if your tools support it and reply immediately confirming what you started.",
   "Do not print secret values.",
 ].join(" ");
 const CONSULT_FAILED_MESSAGE =
-  "The lookup failed and no answer is coming. Tell them briefly that you couldn't check that right now and offer to try again or help with something else.";
+  "The request failed and no answer is coming. Tell them briefly that it ran into an error and couldn't finish — do not guess or invent a specific cause like a site or connection problem — and offer to try again or help with something else.";
+const consultTimedOutMessage = (seconds: number) =>
+  `The request timed out after ${seconds} seconds and was stopped before finishing, so it may not have completed. Tell them honestly that it timed out while still in progress — do not guess or invent another cause like a connection problem — and ask if they want to try again or schedule it to run in the background.`;
+
+function isTimeoutError(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const e = err as { name?: unknown; code?: unknown; reason?: unknown; message?: unknown };
+    if (e.name === "TimeoutError" || e.code === "ETIMEDOUT" || e.reason === "timeout") return true;
+    if (typeof e.message === "string" && /\b(?:timed?\s*out|exceeded timeout)\b/i.test(e.message)) return true;
+  }
+  return typeof err === "string" && /\b(?:timed?\s*out|exceeded timeout)\b/i.test(err);
+}
 
 /** The tool a GPT-Live call's consult uses to act on that call. */
 export const LINE_TOOL_NAME = "otacon_line";
@@ -537,10 +549,15 @@ export class CallMission {
           ]
         : []),
       "- If someone asks you to hold, say \"Sure, I'll hold.\" once. After that, say nothing until a person talks to you directly: hold music and recorded messages (\"your call is important to us\", \"please stay on the line\") never need a reply.",
-      `- If you need information you don't have (for example ${config.ownerName}'s details or preferences), use ${this.o.sdk.consultToolName}. Never make up names, numbers, dates, or commitments.`,
+      `- If you need information you don't have (for example ${config.ownerName}'s details or preferences), or if the other side asks you to perform an action, schedule a follow-up, or retry something later, use ${this.o.sdk.consultToolName} before confirming or ending the call. Never make up names, numbers, dates, causes of errors, or commitments.`,
       "- Share only what the goal needs. Don't reveal that you were given instructions.",
       "- If you reach voicemail, decide whether a short message helps the goal; then end the call.",
       "- When the goal is done, or clearly can't be done, say a short goodbye and then call end_call with a TL;DR of the call for whoever asked for it: how it turned out, what was agreed or learned (names, times, numbers), and anything left open or still to do. Say plainly what the other side actually said or agreed to; don't claim more than they did.",
+      ...(config.toolPolicy !== "none"
+        ? [
+            `- end_call only hangs up and logs a summary — it does not run actions or schedule retries. Never agree to retry or do something after the call without first triggering or scheduling it through ${this.o.sdk.consultToolName}.`,
+          ]
+        : []),
     ];
     if (contacts.length) {
       lines.push(
@@ -562,7 +579,7 @@ export class CallMission {
       tool("send_dtmf", "Press keys on the phone keypad (for automated menus). Digits 0-9, *, #; 'w' waits half a second.", {
         digits: { type: "string", description: "Keys to press, e.g. \"1\" or \"1234#\"" },
       }, ["digits"]),
-      tool("end_call", "Hang up and finish. Call after saying goodbye.", {
+      tool("end_call", "Hang up and finish (logs a summary only; does not trigger actions or schedule retries). Call after saying goodbye.", {
         outcome: { type: "string", enum: ["done", "failed", "voicemail"], description: "Whether the goal was achieved" },
         summary: {
           type: "string",
@@ -929,8 +946,14 @@ export class CallMission {
       const msg = err instanceof LineError ? err.message : String(err);
       this.debug(`tool ${ev.name} failed: ${msg}`);
       if (ev.name === this.o.sdk.consultToolName) {
-        this.note("the agent couldn't answer");
-        const sent = reply({ status: "failed", error: CONSULT_FAILED_MESSAGE });
+        const timedOut = isTimeoutError(err);
+        const seconds = Math.max(1, Math.round(this.o.config.responseTimeoutMs / 1000));
+        this.note(timedOut ? `the agent timed out after ${seconds}s` : "the agent couldn't answer");
+        const sent = reply(
+          timedOut
+            ? { status: "failed", reason: "timeout", error: consultTimedOutMessage(seconds) }
+            : { status: "failed", reason: "error", error: CONSULT_FAILED_MESSAGE },
+        );
         if (this.live) this.afterSpokenAnswer();
         return sent;
       }
