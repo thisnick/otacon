@@ -391,18 +391,109 @@ test("Gemini Live: the model calls the call's tools itself, consults through its
   assert.deepEqual(s.bridgeEvents, [], "no raw events for a bridge without them");
 });
 
-test("Gemini Live: end_call hangs up after the goodbye", async () => {
+test("Gemini Live: end_call waits for the goodbye turn to finish before hanging up", async () => {
   const { s, link, reports } = await connected({ gemini: true });
   const ending = s.tool("end_call", { outcome: "done", summary: "Moved to Thursday." });
   await settle();
   assert.deepEqual(s.toolResults.at(-1)?.result, { status: "ending" });
   assert.equal(s.toolResults.at(-1)?.options, undefined);
+  assert.equal(link.types().includes("hangup"), false, "waits for Gemini Live's goodbye turn before draining audio");
+  s.params.onResponseDone({ status: "completed" });
+  await settle();
+  assert.ok(link.markCount >= 1, "drains buffered goodbye audio after turnComplete");
   mock.timers.tick(10_000);
   await ending;
   await settle();
   assert.deepEqual(link.cmds.at(-1), { type: "hangup", fields: { call: "c1" } });
   assert.equal(reports.length, 1);
   assert.equal(reports[0].outcome, "completed");
+
+  // Bounded fallback if onResponseDone never arrives.
+  const fallback = await connected({ gemini: true });
+  const endingFallback = fallback.s.tool("end_call", { outcome: "done", summary: "Done." });
+  await settle();
+  assert.equal(fallback.link.types().includes("hangup"), false);
+  mock.timers.tick(5_000);
+  await settle();
+  mock.timers.tick(10_000);
+  await endingFallback;
+  await settle();
+  assert.deepEqual(fallback.link.cmds.at(-1), { type: "hangup", fields: { call: "c1" } });
+});
+
+test("inbound calls keep the line open after consults, deduplicate in-flight consults, and refuse premature end_call", async () => {
+  const { m, link, sessions, consults, sdk, reports } = setup({ direction: "inbound", gemini: true });
+  let finishConsult!: (r: { text: string }) => void;
+  sdk.consult = (p) => {
+    consults.push(p);
+    return new Promise((resolve) => {
+      finishConsult = resolve;
+    });
+  };
+  m.start();
+  await settle();
+  const s = sessions[0];
+  assert.match(s.params.instructions, /Never end the call just because a request or lookup finished/);
+  assert.doesNotMatch(s.params.instructions, /When the goal is done/);
+  const endCallTool = s.params.tools.find((t: any) => t.name === "end_call");
+  assert.match(endCallTool.description, /On incoming calls, only call this after/);
+
+  // Start a consult and hold it open.
+  const firstConsult = s.tool("openclaw_agent_consult", { question: "Apply for Connie's makeup token" });
+  await settle();
+  assert.equal(consults.length, 1);
+
+  // Duplicate consult while in flight is rejected without starting a second agent run.
+  const dup = await s.tool("openclaw_agent_consult", { question: "Apply for Connie's makeup token" });
+  assert.equal(dup.result.status, "busy");
+  assert.match(dup.result.message, /already in progress/i);
+  assert.equal(consults.length, 1);
+
+  // end_call while consult is still running is refused.
+  const duringConsult = await s.tool("end_call", { outcome: "done", summary: "Early" });
+  assert.equal(duringConsult.result.status, "not_ending");
+  assert.match(duringConsult.result.error, /still in progress/i);
+  assert.equal(link.types().includes("hangup"), false);
+
+  // Consult finishes, but model immediately calls end_call before speaking the result.
+  finishConsult({ text: "Connie is marked absent and approved." });
+  await firstConsult;
+  const beforeSpeaking = await s.tool("end_call", { outcome: "done", summary: "Applied." });
+  assert.equal(beforeSpeaking.result.status, "not_ending");
+  assert.match(beforeSpeaking.result.error, /not told the caller the result yet/i);
+  assert.equal(link.types().includes("hangup"), false);
+
+  // Once the model speaks the result, end_call is allowed after the caller wraps up.
+  s.speak(modelAudio(true));
+  const ending = s.tool("end_call", { outcome: "done", summary: "Applied for Connie." });
+  await settle();
+  assert.deepEqual(s.toolResults.at(-1)?.result, { status: "ending" });
+  s.params.onResponseDone({ status: "completed" });
+  await settle();
+  mock.timers.tick(10_000);
+  await ending;
+  await settle();
+  assert.deepEqual(link.cmds.at(-1), { type: "hangup", fields: { call: "in1" } });
+  assert.equal(reports[0].outcome, "completed");
+
+  // OpenAI Realtime (quietOk): duplicate consult returns busy with suppressResponse: true.
+  const rt = await connected();
+  let finishRt!: (r: { text: string }) => void;
+  rt.sdk.consult = (p) => {
+    rt.consults.push(p);
+    return new Promise((resolve) => {
+      finishRt = resolve;
+    });
+  };
+  const rtFirst = rt.s.tool("openclaw_agent_consult", { question: "Check calendar" });
+  await settle();
+  const rtDup = await rt.s.tool("openclaw_agent_consult", { question: "Check calendar" });
+  assert.equal(rtDup.result.status, "busy");
+  assert.equal(rtDup.options?.suppressResponse, true);
+  assert.equal(rt.consults.length, 1);
+  finishRt({ text: "Free at 2 PM." });
+  await rtFirst;
+  await rt.m.finish("completed");
 });
 
 test("live: the agent presses keys, and ends the call once the model has said goodbye", async () => {
